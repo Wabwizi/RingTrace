@@ -28,7 +28,7 @@ const GLOBAL_CSS = `
   @keyframes rt-verified-in{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:scale(1)}}
   @keyframes rt-emerald-pulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.35)}50%{box-shadow:0 0 0 4px rgba(16,185,129,0)}}
   .rt-card{animation:rt-glow-in .25s ease both}
-  .rt-finding{transition:all .15s ease;cursor:default}
+  .rt-finding{transition:all .15s ease}
   .rt-finding:hover{filter:brightness(1.12);transform:translateX(2px)}
   .rt-btn{transition:all .15s ease}
   .rt-btn:hover{filter:brightness(1.25);transform:translateY(-1px)}
@@ -45,32 +45,8 @@ const GLOBAL_CSS = `
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE: data_normalizer  v2 — 12-upgrade enterprise edition
-//
-// FORMAT AUTO-DETECTION HIERARCHY (wizard fires only if ALL fail):
-//  1. M-Pesa statement  — "receipt no" + "details" / "paid in" / "withdrawn"
-//  2. Airtel statement  — "transaction id" + "description" / credit/debit cols
-//  3. Bank statement    — (date + description/narration) + (credit col OR debit col)
-//  4. Generic ledger    — explicit sender + receiver + amount headers
-//  5. → WIZARD          — none of the above matched
-//
-// Key upgrades over v1:
-//  U1  Broader alias matching — "Receipt Number" ≠ "receipt no" ≠ failure
-//  U2  Index -1 safety        — missing columns degrade gracefully, never crash
-//  U3  Paybill/Till regex     — pulls 5-8 digit IDs from Details field
-//  U4  Stable entity hash     — word-sorted djb2 so "KPLC" == "KPLC LTD"
-//  U5  Entity normalisation   — strips LTD / PLC / LIMITED / TRANSFER TO
-//  U6  Deduplication Set      — re-uploading same file never doubles Risk Score
-//  U7  Metadata preservation  — rawDetails on each tx for node click panel
-//  U8  Provider fallback      — "MOBILE_MONEY" / "BANK" when unknown
-//  U9  Bank dual-column       — separate Credit / Debit cols → directional arrows
-//  U10 Messy CSV resilience  — BOM strip, semicolons → commas, blank row skip
-//  U11 Descriptive errors    — tells user exactly which column was missing
-//  U12 Bank header detection — KCB/Equity/Co-op skip wizard automatically
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// ── U4: Stable entity hash ───────────────────────────────────────────────────
-// Strips noise, sorts words alphabetically, then runs djb2.
-// "KPLC LTD" → "KPLC", sorted → "KPLC" → same hash as just "KPLC"
 function stableEntityHash(raw){
   const cleaned=raw.toUpperCase()
     .replace(/\b(LTD|LIMITED|PLC|CO\.?OP|SACCO|AGENCY|TRANSFER\s+TO|PAYMENT\s+TO|FROM)\b/g,"")
@@ -85,30 +61,18 @@ function stableEntityHash(raw){
   return Math.abs(h).toString(16).toUpperCase().padStart(6,"0").slice(0,6);
 }
 
-// ── U3: Extract counterparty from a Details/Description string ──────────────
-// Priority: Kenyan phone > Paybill/Till > Business name hash
 function extractCounterparty(details){
   if(!details)return null;
   const d=details.trim();
-  // Kenyan mobile numbers: +254 or 07XX/01XX
   const phone=d.match(/(\+?254[67]\d{8}|0[67]\d{8}|01[0-9]\d{7})/);
   if(phone)return phone[0].replace(/^\+?254/,"0");
-  // Paybill / Till / Business No — 4 to 8 digits after keyword
   const pb=d.match(/(?:pay\s*bill|paybill|till|business\s*no\.?|biller|merchant)[^\d]*(\d{4,8})/i);
   if(pb)return"PB_"+pb[1];
-  // Standalone 5-8 digit number (common Paybill without keyword)
   const num=d.match(/\b(\d{5,8})\b/);
   if(num)return"PB_"+num[1];
-  // Fall back to hashed entity name — stable across slightly different descriptions
   return"ENT_"+stableEntityHash(d);
 }
 
-// ── Column alias map — covers real-world header variations + SACCO language ──
-// C1 (Change 1): SACCO alias dictionary expansion.
-// SACCO files use member_name/account_name for sender, counterparty for receiver,
-// txn_amount/amount_kes for amount. These are now first-class aliases so the
-// engine builds the graph with real human names (COLLINS N MAINA) without
-// triggering the manual mapping wizard or anonymising to BANK_XXXXXX.
 const COL_ALIASES={
   timestamp:["timestamp","date","completion time","transaction date","txn date",
              "created_at","value date","time","date/time","posting date",
@@ -117,7 +81,6 @@ const COL_ALIASES={
   sender:   ["sender","from","source","payer","originator","debit account",
              "from account","from_account","paid out by","debited from",
              "sending account","account debited","mtumaji","anatuma","kutoka",
-             // SACCO / co-operative ledger aliases (C1)
              "member_name","member name","account_name","account name",
              "full_name","full name","member_no","member no","account_no",
              "account no","member id","accountholder","account holder",
@@ -125,14 +88,12 @@ const COL_ALIASES={
   receiver: ["receiver","to","destination","payee","beneficiary","credit account",
              "to account","to_account","recipient","paid to","credited to",
              "receiving account","account credited","mpokeaji","anapokea","kwenda",
-             // SACCO / co-operative ledger aliases (C1)
              "counterparty","counter_party","counter party","beneficiary_name",
              "beneficiary name","recipient_name","recipient name","payee_name",
              "payee name","creditor","payable to","receiving_member",
              "receiving member","destination_account","destination account"],
   amount:   ["amount","transaction amount","value","paid in (kes)","paid in",
              "withdrawn (kes)","withdrawn","trans amount","kiasi","jumla",
-             // SACCO / ledger aliases (C1)
              "txn_amount","txn amount","amount_kes","amount kes","loan_amount",
              "loan amount","repayment","repayment_amount","repayment amount",
              "principal","disbursement","disbursement_amount","net amount",
@@ -142,7 +103,6 @@ const COL_ALIASES={
   channel:  ["channel","transaction type","type","method","platform","payment method",
              "njia","aina","mode","payment_mode","payment mode","trans type",
              "transaction_type"],
-  // C4: explicit transaction id for U6 dedup on time-blind data
   id:       ["id","transaction id","transaction_id","txn id","txn_id",
              "receipt no","receipt no.","receipt","reference","ref","ref no",
              "ref_no","trans ref","trans_ref","reference no","reference_no"],
@@ -151,7 +111,6 @@ const COL_ALIASES={
 function detectCols(headers){
   const lo=headers.map(h=>h.toLowerCase().trim());const map={};
   for(const[f,a]of Object.entries(COL_ALIASES)){
-    // Exact match first, then partial
     let i=lo.findIndex(h=>a.includes(h));
     if(i===-1)i=lo.findIndex(h=>a.some(x=>h.includes(x)));
     if(i!==-1)map[f]=i;
@@ -159,70 +118,52 @@ function detectCols(headers){
   return map;
 }
 
-// ── Format detection helpers ─────────────────────────────────────────────────
 function hasCol(lo,keys){return lo.some(h=>keys.some(k=>h.includes(k)));}
 
 function sniffFormat(headers){
   const lo=headers.map(h=>h.toLowerCase().trim());
-  
-  // 1. Detect M-Pesa
   const isMpesa=(hasCol(lo,["receipt no","receipt"])&&hasCol(lo,["details","paid in","withdrawn"]));
-  
-  // 2. Detect Airtel
   const isAirtel=(hasCol(lo,["transaction id","trans id"])&&hasCol(lo,["description","details","narration"]));
-  
-  // 3. Detect Generic/SACCO Ledger (Do this BEFORE checking for Bank)
   const colMap=detectCols(headers);
   const isGeneric=(colMap.sender!==undefined&&colMap.receiver!==undefined&&
                    (colMap.amount!==undefined||colMap.credit!==undefined||colMap.debit!==undefined));
-
-  // 4. Detect Personal Bank Statement (Only if it's NOT a generic/SACCO ledger)
   const isBank=(
-    !isGeneric && // <-- THIS IS THE CRITICAL FIX
+    !isGeneric &&
     hasCol(lo,["date","posting date","value date","entry date","trans date"])&&
     hasCol(lo,["description","narration","particulars","transaction details","remarks"])&&
     (hasCol(lo,["credit","credit amount","cr amount","(cr)","money in"])||
      hasCol(lo,["debit","debit amount","dr amount","(dr)","money out"]))
   );
-
   return{isMpesa,isAirtel,isMobileMoney:isMpesa||isAirtel,isBank,isGeneric,colMap,lo};
 }
-// U12: detectColsWithConfidence — wizard only fires if truly unrecognisable
+
 function detectColsWithConfidence(headers){
   const{isMobileMoney,isBank,isGeneric,colMap}=sniffFormat(headers);
   const confident=isMobileMoney||isBank||isGeneric;
   return{confident,colMap,headers};
 }
 
-// ── Date normaliser — handles all Kenyan bank/telco date formats ─────────────
 function normDate(s){
   if(!s)return null;
-  s=String(s).trim().replace(/^\uFEFF/,""); // strip BOM if embedded
+  s=String(s).trim().replace(/^\uFEFF/,"");
   if(!s||s==="-"||s.toLowerCase()==="n/a"||s.toLowerCase()==="nil")return null;
-  // ISO: 2024-01-15 or 2024-01-15T09:00
   if(/^\d{4}-\d{2}-\d{2}/.test(s)){const d=new Date(s);return isNaN(d)?null:d.toISOString();}
-  // DD/MM/YYYY HH:MM or DD/MM/YYYY HH:MM:SS (M-Pesa, KCB)
   const m1=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
   if(m1){const[,d,mo,yr,hr,min,sec="00"]=m1;const dt=new Date(`${yr}-${mo.padStart(2,"0")}-${d.padStart(2,"0")}T${hr.padStart(2,"0")}:${min}:${sec}`);return isNaN(dt)?null:dt.toISOString();}
-  // DD/MM/YYYY (Equity, Co-op)
   const m2=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if(m2){const[,d,mo,yr]=m2;const dt=new Date(`${yr}-${mo.padStart(2,"0")}-${d.padStart(2,"0")}`);return isNaN(dt)?null:dt.toISOString();}
-  // DD-MM-YYYY or DD-Mon-YYYY (e.g. 15-Jan-2024)
   const m3=s.match(/^(\d{1,2})[- ]([A-Za-z]{3})[- ](\d{4})/);
   if(m3){const fb=new Date(s);return isNaN(fb)?null:fb.toISOString();}
-  // Unix seconds
   if(/^\d{10}$/.test(s))return new Date(parseInt(s)*1000).toISOString();
   const fb=new Date(s);return isNaN(fb)?null:fb.toISOString();
 }
 
-// ── Amount normaliser — strips KES, commas, currency symbols ─────────────────
 function normAmount(r){
   if(r===null||r===undefined||r==="")return 0;
   const cleaned=String(r).replace(/[KES,\s]/gi,"").replace(/[^0-9.\-]/g,"");
   return Math.abs(parseFloat(cleaned)||0);
 }
 
-// ── U10: CSV line parser — handles quoted fields ─────────────────────────────
 function parseCSVLine(line){
   const vals=[];let cur="",inQ=false;
   for(const ch of line){
@@ -234,19 +175,11 @@ function parseCSVLine(line){
   return vals.map(v=>v.replace(/^["']|["']$/g,"").trim());
 }
 
-// ── U10: Messy CSV pre-cleaner ───────────────────────────────────────────────
-// Handles: UTF-8 BOM, non-breaking spaces, semicolon delimiters, Windows CRLF
 function cleanRaw(raw){
-  return raw
-    .replace(/^\uFEFF/,"")           // BOM
-    .replace(/\u00A0/g," ")          // non-breaking space → regular space
-    .replace(/\r\n/g,"\n")           // Windows CRLF
-    .replace(/\r/g,"\n");            // old Mac CR
+  return raw.replace(/^\uFEFF/,"").replace(/\u00A0/g," ").replace(/\r\n/g,"\n").replace(/\r/g,"\n");
 }
 
-// ── U10: Auto-convert semicolon-delimited files ──────────────────────────────
 function normDelimiter(lines){
-  // Check first 5 data lines — if ALL have semicolons and NO commas, convert
   const sample=lines.slice(1,6).filter(l=>l.trim());
   if(sample.length>0&&sample.every(l=>l.includes(";")&&!l.includes(","))){
     return lines.map(l=>l.replace(/;/g,","));
@@ -254,32 +187,25 @@ function normDelimiter(lines){
   return lines;
 }
 
-// ── Find where the actual data table begins (skip bank metadata headers) ─────
 function findDataStart(lines){
   for(let i=0;i<lines.length;i++){
     const l=lines[i].toLowerCase();
-    // Skip known metadata/summary lines
     if(l.includes("request date")||l.includes("statement period")||
        l.includes("account name")||l.includes("account number")||
        l.includes("branch")||l.includes("customer")||
        l.includes("opening balance")||l.includes("closing balance")||
        (l.includes("summary")&&!l.includes("description"))||
        (l.includes("transaction type")&&lines[i].split(",").length<3))continue;
-    // M-Pesa / Airtel signals
     if(l.includes("receipt no")||l.includes("completion time")||
        l.includes("transaction id")&&l.includes("description"))return i;
-    // Bank statement table headers
     if((l.includes("description")||l.includes("narration")||l.includes("particulars"))&&
        (l.includes("credit")||l.includes("debit")||l.includes("amount")))return i;
-    // Generic ledger
     if((l.includes("sender")&&l.includes("receiver"))||
        (l.includes("from")&&l.includes("to")&&l.includes("amount"))||
        l.includes("transaction date"))return i;
-    // SACCO ledger: member_name / account_name / counterparty headers (C1)
     if((l.includes("member_name")||l.includes("member name")||l.includes("account_name")||l.includes("account name"))&&
        (l.includes("counterparty")||l.includes("amount")||l.includes("txn_amount")||l.includes("txn amount")))return i;
     if((l.includes("member")&&l.includes("counterparty"))||(l.includes("accountholder")&&l.includes("amount")))return i;
-    // Fallback: line has ≥4 comma-separated fields and contains "date"
     if(l.split(",").length>=4&&l.includes("date"))return i;
   }
   return 0;
@@ -289,43 +215,30 @@ function rowsFromCSV(raw){
   if(!raw?.trim())throw new Error("Empty file.");
   const cleaned=cleanRaw(raw);
   let allLines=cleaned.split("\n");
-  allLines=normDelimiter(allLines);           // U10: auto semicolon fix
+  allLines=normDelimiter(allLines);
   const start=findDataStart(allLines);
-  const lines=allLines.slice(start).filter(l=>l.trim()&&l.replace(/,/g,"").trim()); // skip blank rows
+  const lines=allLines.slice(start).filter(l=>l.trim()&&l.replace(/,/g,"").trim());
   if(lines.length<2)throw new Error("No data rows found. The file may be a summary-only export — try exporting the full transaction list.");
   return{headers:parseCSVLine(lines[0]),rows:lines.slice(1).map(parseCSVLine)};
 }
 
-// ── Core transaction builder — three paths: Mobile Money / Bank / Generic ────
-// C5: Returns {txs, reasons} so the auditor can see WHY each row was dropped
-//     (instead of a mysterious aggregate "Rows Cleaned" number).
 function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
   const{isMpesa,isAirtel,isMobileMoney,isBank,lo}=sniffFormat(headers);
-  const seenTx=new Set(); // U6: deduplication
+  const seenTx=new Set();
   const txs=[];
-  // C5: per-reason audit buckets
   const reasons={bad_timestamp:0,missing_party:0,zero_amount:0,below_min:0,duplicate:0,bad_details:0};
 
-  // ── PATH 1: Mobile Money (M-Pesa & Airtel) ───────────────────────────────
-  // Works exactly as v7 but now with U2 safety, U3 paybill regex, U6 dedup, U7 metadata
   if(isMobileMoney){
     const detI=lo.findIndex(h=>h.includes("details")||h.includes("description")||h.includes("narration"));
-    // M-Pesa uses "Completion Time", Airtel uses "Date"/"Timestamp"
     const tI=isMpesa
       ?lo.findIndex(h=>h.includes("completion time")||h.includes("date")||h.includes("timestamp"))
       :lo.findIndex(h=>h.includes("date")||h.includes("timestamp")||h.includes("time"));
-    // M-Pesa: "Paid In" / "Withdrawn". Airtel: "Credit" / "Debit"
     const piI=lo.findIndex(h=>h.includes("paid in")||h.includes("credit")||h.includes("money in"));
     const wI =lo.findIndex(h=>h.includes("withdrawn")||h.includes("debit")||h.includes("money out"));
     const chI=lo.findIndex(h=>h.includes("channel")||h.includes("type")||h.includes("method"));
-    // U2: Index safety — if critical columns are missing, return empty with clear error
-    if(detI===-1){
-      throw new Error(`Mobile money file detected but "Details"/"Description" column not found. Headers: [${headers.join(", ")}]`);
-    }
-    if(tI===-1){
-      throw new Error(`Mobile money file detected but date/time column not found. Headers: [${headers.join(", ")}]`);
-    }
-    const provider=isMpesa?"MPESA":isAirtel?"AIRTEL":"MOBILE_MONEY"; // U8
+    if(detI===-1) throw new Error(`Mobile money file detected but "Details"/"Description" column not found. Headers: [${headers.join(", ")}]`);
+    if(tI===-1) throw new Error(`Mobile money file detected but date/time column not found. Headers: [${headers.join(", ")}]`);
+    const provider=isMpesa?"MPESA":isAirtel?"AIRTEL":"MOBILE_MONEY";
     rows.forEach((v,ri)=>{
       const details=(v[detI]||"").trim();
       const ts=normDate(v[tI]);
@@ -333,21 +246,17 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       const wd=wI !==-1?normAmount(v[wI]):0;
       if(!details){reasons.bad_details++;return;}
       if(!pi&&!wd){reasons.zero_amount++;return;}
-      // U3: extract counterparty with paybill/till intelligence
       const cp=extractCounterparty(details);
       if(!cp){reasons.bad_details++;return;}
       const channelName=(chI!==-1&&v[chI])?v[chI].toUpperCase():provider;
       const push=(amt,s,r)=>{
         if(amt<=0){reasons.zero_amount++;return;}
         if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
-        // C4: U6 dedup — append row index so identical-amount same-second
-        // legitimate repeats survive (e.g., M-Pesa retries / structuring bursts).
-        // Per-file row order is stable, so re-uploads still dedup correctly.
         const dk=`${ts}|${amt}|${s}|${r}|${ri}`;
         if(seenTx.has(dk)){reasons.duplicate++;return;}
         seenTx.add(dk);
         txs.push({timestamp:ts,sender:s,receiver:r,amount:amt,channel:channelName,
-                  meta:{rawDetails:details,row:ri}}); // U7: metadata
+                  meta:{rawDetails:details,row:ri}});
       };
       push(pi,cp,"MY_ACCOUNT");
       push(wd,"MY_ACCOUNT",cp);
@@ -356,32 +265,22 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
     return{txs,reasons};
   }
 
-  // ── PATH 2: Bank Statement (KCB / Equity / Co-op / Standard Chartered) ───
-  // Auto-detected — NO wizard. Credit = inbound, Debit = outbound. U9, U10, U12.
   if(isBank){
-    // Date column
     const tI=lo.findIndex(h=>h.includes("value date")||h.includes("posting date")||
                                h.includes("entry date")||h.includes("trans date")||
                                h.includes("transaction date")||h.includes("date"));
-    // Description / Narration / Particulars
     const descI=lo.findIndex(h=>h.includes("description")||h.includes("narration")||
                                   h.includes("particulars")||h.includes("transaction details")||
                                   h.includes("remarks")||h.includes("details"));
-    // Credit (inbound to account) — highest priority exact, then partial
     const crI=lo.findIndex(h=>h.includes("credit amount")||h.includes("cr amount")||
                                 h.includes("(cr)")||h.includes("money in")||
                                 (h.includes("credit")&&!h.includes("account")&&!h.includes("card")));
-    // Debit (outbound from account)
     const drI=lo.findIndex(h=>h.includes("debit amount")||h.includes("dr amount")||
                                 h.includes("(dr)")||h.includes("money out")||
                                 (h.includes("debit")&&!h.includes("account")&&!h.includes("card")));
-    // Reference (optional — nice for dedup)
     const refI=lo.findIndex(h=>h.includes("ref")||h.includes("cheque")||h.includes("trans ref")||h.includes("id"));
-    // U2: at least a date and a description are needed
     if(tI===-1||descI===-1){
-      // Don't throw — fall through to generic path which will try its best
     } else {
-      // Determine bank from headers for channel label
       const bankName=lo.some(h=>h.includes("kcb"))?"KCB":
                      lo.some(h=>h.includes("equity"))?"EQUITY":
                      lo.some(h=>h.includes("co-op")||h.includes("coop")||h.includes("cooperative"))?"CO-OP":
@@ -391,53 +290,41 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
         const rawDesc=(v[descI]||"").trim();
         if(!ts){reasons.bad_timestamp++;return;}
         if(!rawDesc){reasons.bad_details++;return;}
-        // U5: normalise entity name before hashing — strip corporate suffixes
         const entId="BANK_"+stableEntityHash(rawDesc);
         const crAmt=crI!==-1?normAmount(v[crI]):0;
         const drAmt=drI!==-1?normAmount(v[drI]):0;
         const push=(amt,s,r)=>{
           if(amt<=0){reasons.zero_amount++;return;}
           if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
-          // U6: use ref if available, else ts+amt+s+r+ri (C4 hardening)
           const refVal=refI!==-1?(v[refI]||""):"";
           const dk=`${ts}|${amt}|${s}|${r}|${refVal||ri}`;
           if(seenTx.has(dk)){reasons.duplicate++;return;}
           seenTx.add(dk);
           txs.push({timestamp:ts,sender:s,receiver:r,amount:amt,channel:bankName,
-                    meta:{rawDetails:rawDesc,row:ri}}); // U7
+                    meta:{rawDetails:rawDesc,row:ri}});
         };
-        // U9: directional mapping — Credit = entity → MY_ACCOUNT (inbound)
-        //                           Debit  = MY_ACCOUNT → entity (outbound)
         if(crAmt>0)push(crAmt,entId,"MY_ACCOUNT");
         if(drAmt>0)push(drAmt,"MY_ACCOUNT",entId);
-        // If only a single "Amount" column exists with no separate cr/dr
         if(crI===-1&&drI===-1){
           const singleAmt=colMap.amount!==undefined?normAmount(v[colMap.amount]):0;
-          // Attempt direction from description keywords
           const isInbound=/receipt|received|cr|credit|paid in|deposit/i.test(rawDesc);
           const isOutbound=/withdrawal|withdrew|dr|debit|paid out|transfer out|payment/i.test(rawDesc);
           if(isInbound)push(singleAmt,entId,"MY_ACCOUNT");
           else if(isOutbound)push(singleAmt,"MY_ACCOUNT",entId);
-          else push(singleAmt,entId,"MY_ACCOUNT"); // assume inbound if ambiguous
+          else push(singleAmt,entId,"MY_ACCOUNT");
         }
       });
       if(txs.length>0)return{txs,reasons};
-      // If 0 results from bank path, fall through to generic — don't throw yet
     }
   }
 
-  // ── PATH 3: Generic Ledger (explicit sender / receiver columns) ───────────
-  // Also handles the wizard-confirmed mapping with any manual column assignment
   if(colMap.sender===undefined||colMap.receiver===undefined){
-    // Nothing matched — this should have been caught by detectColsWithConfidence
-    // Provide a maximally helpful error instead of a crash
     throw new Error(
       `Could not identify required columns. Detected headers: [${headers.slice(0,8).join(", ")}${headers.length>8?"…":""}]. ` +
       `RingTrace needs at minimum: a Sender column, a Receiver column, and an Amount or Credit/Debit column. ` +
       `For Kenyan bank statements ensure the file is the full transaction list (not a summary page).`
     );
   }
-  // Fallback amount: prefer credit col, then debit col, then amount col
   rows.forEach((v,ri)=>{
     const ts=colMap.timestamp!==undefined?normDate(v[colMap.timestamp]):null;
     const sender=(v[colMap.sender]||"").trim();
@@ -447,7 +334,6 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       if (colMap.amount !== undefined) {
         amt = normAmount(v[colMap.amount]);
       } else {
-        // SACCOs split amounts. Read both columns and take the one that isn't zero.
         const cr = colMap.credit !== undefined ? normAmount(v[colMap.credit]) : 0;
         const dr = colMap.debit !== undefined ? normAmount(v[colMap.debit]) : 0;
         amt = Math.max(cr, dr);
@@ -455,20 +341,15 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
     if(amt<=0){reasons.zero_amount++;return;}
     if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
     const channel=colMap.channel!==undefined?(v[colMap.channel]||"MPESA").trim().toUpperCase():"MPESA";
-    // C4: U6 patch for time-blind data — include explicit transaction id when
-    // present, otherwise the row index. This stops same-day same-amount
-    // structuring bursts (the EXACT signal we want to catch) from being
-    // collapsed to one row when the timestamp lacks hour/minute precision.
     const refVal = colMap.id !== undefined ? (v[colMap.id] || "") : "";
     const dk=`${ts}|${amt}|${sender}|${receiver}|${refVal||ri}`;
-    if(seenTx.has(dk)){reasons.duplicate++;return;} // U6
+    if(seenTx.has(dk)){reasons.duplicate++;return;}
     seenTx.add(dk);
-    txs.push({timestamp:ts,sender,receiver,amount:amt,channel,meta:{rawDetails:"",row:ri}}); // U7
+    txs.push({timestamp:ts,sender,receiver,amount:amt,channel,meta:{rawDetails:"",row:ri}});
   });
   return{txs:txs.filter(tx=>tx.amount>0),reasons};
 }
 
-// ── Entry point ───────────────────────────────────────────────────────────────
 function normalizeCSV(raw,minAmount=0){
   const{headers,rows}=rowsFromCSV(raw);
   const{confident,colMap}=detectColsWithConfidence(headers);
@@ -505,7 +386,7 @@ function validateFile(file,raw){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MODULE: graph_engine  (+trustedEntities Engine Intercept — Piece 3)
+// MODULE: graph_engine
 // ═══════════════════════════════════════════════════════════════════════════════
 function buildGraph(txs){
   const nm=new Map();
@@ -521,25 +402,12 @@ function buildGraph(txs){
   return{nodes,edges};
 }
 
-// trustedEntities: Set<string> of verified Paybill/Till/phone IDs
-// ENGINE INTERCEPT: verified entities are quarantined from RT-002 hub alerts
-// and from the risk score. They are NOT exempted from RT-001 (cycles) or RT-003
-// (velocity) — a verified account abused in a ring still fires.
 function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
   const avg=nodes.reduce((s,n)=>s+n.deg,0)/(nodes.length||1);
-  // All structural hubs found by math
   const allHubs=new Set(nodes.filter(n=>n.deg>=Math.max(4,avg*2)||n.inDeg>=4).map(n=>n.id));
-  // Piece 3 — split into Bucket A (threats) and Bucket B (verified)
-  const hubs        =new Set([...allHubs].filter(id=>!trustedEntities.has(id)));   // Bucket A — fires RT-002
-  const verifiedHubs=new Set([...allHubs].filter(id=> trustedEntities.has(id)));  // Bucket B — exempted
+  const hubs        =new Set([...allHubs].filter(id=>!trustedEntities.has(id)));
+  const verifiedHubs=new Set([...allHubs].filter(id=> trustedEntities.has(id)));
 
-  // ── C2: Time-blind degradation ───────────────────────────────────────────────
-  // SACCO ledgers often export date-only columns (2026-01-15 with no HH:MM:SS).
-  // JavaScript parses these as midnight UTC → every transaction appears at the
-  // same millisecond → RT-003 would flag every account as a velocity burst.
-  // FIX: sample up to 50 timestamps. If NONE have a non-midnight time component,
-  // we are working with date-only data. Set hasPreciseTime = false and skip
-  // RT-003 entirely. RT-001 (cycles) and RT-004 (collusion) still run normally.
   const stampSample=txs.filter(tx=>tx.timestamp).slice(0,50);
   const hasPreciseTime=stampSample.length===0||stampSample.some(tx=>{
     const d=new Date(tx.timestamp);
@@ -549,7 +417,6 @@ function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
   const pm=new Map();
   const velocityNodes=new Set(),velocityPairs=[];
 
-  // ── RT-003: only run when timestamps carry actual time precision ─────────────
   if(hasPreciseTime){
     txs.forEach(tx=>{
       if(!tx.timestamp)return;const t=new Date(tx.timestamp).getTime();if(isNaN(t))return;
@@ -566,7 +433,6 @@ function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
       }
     });
   }
-  // hasPreciseTime is exposed so the Insight Banner can note when RT-003 was skipped
 
   const adj=new Map(nodes.map(n=>[n.id,[]]));
   edges.forEach(e=>adj.get(e.source)?.push(e.target));
@@ -587,7 +453,6 @@ function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
   const COLLUSION_VOL_THRESHOLD=100_000;
   const highConfidenceSmurf=new Set(velocityPairs.filter(p=>p.isUniform||p.amounts.reduce((a,b)=>a+b,0)>=COLLUSION_VOL_THRESHOLD).flatMap(p=>[p.from,p.to]));
   const collusionNodes=new Set();
-  // Collusion check uses unverified hubs only (Bucket A)
   hubs.forEach(hubId=>{
     edges.forEach(e=>{
       if((e.target===hubId||e.source===hubId)&&(highConfidenceSmurf.has(e.source)||highConfidenceSmurf.has(e.target))){
@@ -627,11 +492,9 @@ function buildInsights(pats,nodes,edges,txs){
   if(pats.cycles.size>0){const sample=[...pats.cycles].slice(0,4).join(", ");const ce=edges.filter(e=>pats.cycles.has(e.source)&&pats.cycles.has(e.target));ins.push({code:"RT-001",severity:SEV.CRITICAL,title:"Circular Flow Ring Detected",detail:`${pats.cycles.size} account(s) form a closed money loop across ${ce.length} transaction(s). Multi-hop layering to obscure source of funds. Implicated: ${sample}${pats.cycles.size>4?"…":""}.`,recommendation:"File STR with CBK FRC immediately.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold",actions:["File STR with CBK FRC","PEP/sanctions list cross-check","Request 12-month transaction history","Beneficial ownership investigation"]});}
   if(pats.collusionNodes.size>0){const sample=[...pats.collusionNodes].slice(0,4).join(", ");ins.push({code:"RT-004",severity:SEV.COLLUSION,title:"Agent Collusion Risk — SACCO Pattern",detail:`${pats.collusionNodes.size} account(s) show rogue loan officer / M-Pesa agent collusion: a hub fed by high-confidence smurfs (uniform amounts OR >KES 100K burst volume). Accounts: ${sample}${pats.collusionNodes.size>4?"…":""}.`,recommendation:"Cross-reference hub accounts against SACCO staff and registered M-Pesa agents.",regulatory:"SACCO Societies Act 2008 S.71; POCAMLA 2009 S.44; CBK FRC STR",actions:["Cross-reference against SACCO staff register","Check M-Pesa agent registration","Reconcile with loan default records","File STR — agent collusion grounds"]});}
   if(pats.hubs.size>0){const top=[...nodes].filter(n=>pats.hubs.has(n.id)).sort((a,b)=>b.totalVolIn-a.totalVolIn)[0];const vd=top&&top.totalVolIn>0?` Top hub (${top.id}) aggregated KES ${(top.totalVolIn/1000).toFixed(0)}K from ${top.inDeg} source(s).`:"";const sample=[...pats.hubs].slice(0,3).join(", ");ins.push({code:"RT-002",severity:SEV.HIGH,title:"Aggregator Hub / Mule Account",detail:`${pats.hubs.size} unverified account(s) collect from many unrelated sources then push into single large outflows.${vd} Hub(s): ${sample}.`,recommendation:"Verify source of funds and CBK PSP licensing.",regulatory:"POCAMLA 2009 S.45; CBK/PG/15 (CDD); PSP licensing",actions:["Source-of-funds documentation","Verify CBK PSP licensing","Aggregate volume — assess CTR obligation"]});}
-  // PIECE 3 — verified hub insight (informational, not penalised)
   if(pats.verifiedHubs&&pats.verifiedHubs.size>0){const sample=[...pats.verifiedHubs].slice(0,3).join(", ");ins.push({code:"VE-001",severity:SEV.VERIFIED,title:"Verified Corporate Entities Identified",detail:`${pats.verifiedHubs.size} high-volume hub account(s) were matched against your Trusted Entity Registry and exempted from RT-002 scoring. These entities appear to be legitimate institutions. Entity IDs: ${sample}${pats.verifiedHubs.size>3?"…":""}.`,recommendation:"Confirm the Paybill/Till numbers in the registry match official CBK or Safaricom registration records.",regulatory:"CBK PSP Licensing; POCAMLA 2009 S.3 (Know Your Customer)",actions:["Confirm registry entries against official CBK records","Retain registry log as audit documentation"]});}
   if(pats.velocityPairs.length>0){const top=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];const uni=pats.velocityPairs.filter(p=>p.isUniform).length;const tot=pats.velocityPairs.reduce((s,p)=>s+p.amounts.reduce((a,b)=>a+b,0),0);ins.push({code:"RT-003",severity:SEV.HIGH,title:"Velocity Structuring Detected",detail:`${pats.velocityPairs.length} pair(s) burst ${top.count}+ transfers in ${Math.round(top.timeSpanMs/60000)} min. ${uni>0?`${uni} pair(s) used near-identical amounts. `:""}Combined: KES ${(tot/1000).toFixed(0)}K.`,recommendation:"Aggregate burst totals. Any pair ≥ KES 1,000,000 triggers mandatory CTR filing.",regulatory:"POCAMLA 2009 S.44 (Structuring); CBK FRC CTR — KES 1,000,000 threshold",actions:["Aggregate burst totals for CTR","Check sender for multiple registrations","Review 90-day history","File STR if structuring intent evident"]});}
   if(!ins.length){ins.push({code:"RT-000",severity:SEV.CLEAN,title:"No Structural Anomalies Detected",detail:`No circular flows, unverified hubs, collusion patterns, or velocity bursts found across ${txs.length} transaction(s) and ${nodes.length} account(s). Network topology appears structurally normal.`,recommendation:"Manually review any single transaction ≥ KES 1,000,000 (CTR threshold).",regulatory:"CBK FRC CTR — KES 1,000,000 threshold",actions:["Review transactions ≥ KES 1,000,000","Confirm sanctions screening complete"]});}
-  // C2: If RT-003 was suppressed due to date-only data, inject an informational notice
   if(pats.hasPreciseTime===false&&!ins.some(i=>i.code==="RT-003")){
     ins.push({code:"RT-003-SKIP",severity:{label:"INFO",color:"#5b84b1",order:4},title:"Velocity Check Paused — Date-Only Data",detail:`This dataset contains date-level timestamps only (no hour/minute precision). The RT-003 Velocity Structuring detector has been automatically paused to prevent false positives from all transactions appearing at midnight. If your source system supports time-level exports, re-export with HH:MM:SS for full RT-003 coverage.`,recommendation:"Export transaction data with timestamp precision (HH:MM:SS) to enable velocity analysis.",regulatory:"POCAMLA 2009 S.44 (Structuring) — RT-003 applicable when time data is available",actions:["Re-export CSV with timestamp precision","Re-upload to enable RT-003 velocity detection"]});
   }
@@ -639,7 +502,7 @@ function buildInsights(pats,nodes,edges,txs){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MODULE: crypto_utils — AES-256-GCM for .rtcase files
+// MODULE: crypto_utils
 // ═══════════════════════════════════════════════════════════════════════════════
 const RTCASE_VERSION="RT1";
 async function deriveKey(password,salt){const km=await crypto.subtle.importKey("raw",new TextEncoder().encode(password),{name:"PBKDF2"},false,["deriveKey"]);return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:200000,hash:"SHA-256"},km,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);}
@@ -648,7 +511,7 @@ async function decryptCase(envelopeStr,password){let env;try{env=JSON.parse(enve
 async function generateHashId(txs,pats){const allFlagged=[...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])];const vol=txs.reduce((s,t)=>s+(t.amount||0),0);const stamps=txs.map(t=>t.timestamp).filter(Boolean).sort();const fp=`${txs.length}|${vol}|${stamps[0]||""}|${[...new Set(allFlagged)].sort().join(",")}`;try{const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(fp));const hex=Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").toUpperCase().slice(0,16);return`${hex.slice(0,6)}-${hex.slice(6,12)}-${hex.slice(12,16)}`;}catch{return Math.random().toString(16).slice(2,14).toUpperCase().replace(/(.{6})/g,"$1-").slice(0,13);}}
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// VISUAL HELPERS  (+verified entity colours — Piece 4)
+// VISUAL HELPERS 
 // ═══════════════════════════════════════════════════════════════════════════════
 const SAMPLE_CSV=`timestamp,sender,receiver,amount,channel
 2024-01-15 09:00:15,ACC-4521,ACC-7832,4500,MPESA
@@ -671,14 +534,12 @@ const SAMPLE_CSV=`timestamp,sender,receiver,amount,channel
 2024-01-15 13:00:00,ACC-1111,ACC-2222,3000,MPESA
 2024-01-15 14:00:00,ACC-5555,ACC-6666,2000,AIRTEL`;
 
-// Node colour priority: verified > collusion > cycle > hub > velocity > normal
 const nR=(n,p)=>p.verifiedHubs?.has(n.id)?20:p.collusionNodes?.has(n.id)?22:p.hubs.has(n.id)?19:p.cycles.has(n.id)?16:Math.max(8,Math.min(13,6+n.deg*2));
 const nF=(n,p)=>p.verifiedHubs?.has(n.id)?"#064e3b":p.collusionNodes?.has(n.id)?"#2e1065":p.hubs.has(n.id)?"#78350f":p.cycles.has(n.id)?"#7f1d1d":p.velocityNodes.has(n.id)?"#0c4a6e":"#0f1f3d";
 const nS=(n,p)=>p.verifiedHubs?.has(n.id)?"#10b981":p.collusionNodes?.has(n.id)?"#a855f7":p.hubs.has(n.id)?"#f59e0b":p.cycles.has(n.id)?"#ef4444":p.velocityNodes.has(n.id)?"#06b6d4":"#1d4ed8";
 const nGlow=(n,p)=>p.verifiedHubs?.has(n.id)||p.collusionNodes?.has(n.id)||p.cycles.has(n.id)||p.hubs.has(n.id);
 
 function riskScore(p){
-  // Verified hubs (Bucket B) contribute ZERO to the risk score
   let s=0;
   if(p?.cycles?.size>0||p?.collusionNodes?.size>0){s=80+Math.min(20,(p.cycles?.size||0)+(p.collusionNodes?.size||0));}
   else if(p?.hubs?.size>=2||p?.velocityPairs?.length>=2){s=65+Math.min(14,(p.hubs?.size||0)+(p.velocityPairs?.length||0));}
@@ -689,14 +550,12 @@ function riskColor(s){return s>=70?"#ef4444":s>=50?"#a855f7":s>=30?"#f59e0b":"#1
 function riskLabel(s){return s>=70?"HIGH RISK":s>=50?"COLLUSION RISK":s>=30?"MEDIUM RISK":"CLEAN";}
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// COMPONENT: TrustRegistry — Piece 1 (Interactive Registry UI) + Piece 2 (Dynamic Memory)
-// Placed in sidebar below upload zone.
-// trustedEntities: Set<string> (passed down from main app state)
-// onAdd / onRemove: callbacks that update the Set and trigger re-analysis
+// COMPONENT: TrustRegistry
 // ═══════════════════════════════════════════════════════════════════════════════
-function TrustRegistry({trustedEntities,onAdd,onRemove}){
+function TrustRegistry({trustedEntities, onAdd, onRemove, isLoaded}){
   const[input,setInput]=useState("");
   const[error,setError]=useState("");
+  const[expanded,setExpanded]=useState(false);
 
   const handleAdd=()=>{
     const val=input.trim().replace(/\s+/g,"");
@@ -706,16 +565,32 @@ function TrustRegistry({trustedEntities,onAdd,onRemove}){
     setError("");setInput("");onAdd(val);
   };
 
+  if (isLoaded && !expanded) {
+    return (
+      <button onClick={()=>setExpanded(true)} style={{width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", padding:"10px 14px", background:"none", border:"none", borderBottom:"1px solid var(--b0)", cursor:"pointer", flexShrink:0, transition:"background 0.2s"}}>
+        <div style={{display:"flex", alignItems:"center", gap:6}}>
+          <div style={{width:6, height:6, borderRadius:"50%", background:"#10b981", opacity: trustedEntities.size > 0 ? 1 : 0.4}}/>
+          <div style={{fontSize:8, letterSpacing:"0.2em", textTransform:"uppercase", color:"var(--tx2)", fontFamily:"'Rajdhani',sans-serif", fontWeight:600}}>
+            Trusted Entities {trustedEntities.size > 0 ? `(${trustedEntities.size})` : ""}
+          </div>
+        </div>
+        <div style={{fontSize:10, color:"var(--tx3)"}}>▼</div>
+      </button>
+    );
+  }
+
   return(
-    <div style={{padding:"12px 14px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
+    <div style={{padding:"12px 14px",borderBottom:"1px solid var(--b0)",flexShrink:0, position:"relative"}}>
+      {isLoaded && (
+        <button onClick={()=>setExpanded(false)} style={{position:"absolute", right:14, top:10, background:"none", border:"none", color:"var(--tx3)", cursor:"pointer", fontSize:10, padding:4}}>▲</button>
+      )}
       <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:8}}>
         <div style={{width:6,height:6,borderRadius:"50%",background:"#10b981",flexShrink:0}}/>
         <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif"}}>Trusted Entity Registry</div>
       </div>
-      <div style={{fontSize:10,color:"var(--tx3)",lineHeight:1.55,marginBottom:8}}>
+      <div style={{fontSize:10,color:"var(--tx3)",lineHeight:1.55,marginBottom:8, paddingRight:12}}>
         Add verified Paybills, Till numbers, or corporate accounts to exempt them from the RT-002 hub alert and remove them from the Risk Score.
       </div>
-      {/* Input row */}
       <div style={{display:"flex",gap:5,marginBottom:error?5:8}}>
         <input
           value={input}
@@ -724,25 +599,16 @@ function TrustRegistry({trustedEntities,onAdd,onRemove}){
           placeholder="Enter Paybill or Phone..."
           style={{flex:1,background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"5px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace",outline:"none"}}
         />
-        <button
-          onClick={handleAdd}
-          style={{flexShrink:0,width:28,height:28,background:"rgba(16,185,129,.15)",border:"1px solid rgba(16,185,129,.4)",borderRadius:4,color:"#10b981",fontSize:18,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",lineHeight:1,fontWeight:700}}
-          title="Add to registry"
-        >+</button>
+        <button onClick={handleAdd} style={{flexShrink:0,width:28,height:28,background:"rgba(16,185,129,.15)",border:"1px solid rgba(16,185,129,.4)",borderRadius:4,color:"#10b981",fontSize:18,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",lineHeight:1,fontWeight:700}} title="Add to registry">+</button>
       </div>
       {error&&<div style={{fontSize:10,color:"#f87171",marginBottom:7,paddingLeft:2}}>{error}</div>}
-      {/* Pill tags */}
       {trustedEntities.size>0&&(
         <div style={{display:"flex",flexWrap:"wrap",gap:5}}>
           {[...trustedEntities].map(id=>(
             <div key={id} className="rt-vtag" style={{display:"flex",alignItems:"center",gap:4,background:"rgba(16,185,129,.1)",border:"1px solid rgba(16,185,129,.35)",borderRadius:12,padding:"2px 8px 2px 9px",fontSize:10,color:"#10b981",fontFamily:"'JetBrains Mono',monospace"}}>
               <span style={{marginRight:1}}>✓</span>
               <span>{id}</span>
-              <button
-                onClick={()=>onRemove(id)}
-                style={{background:"none",border:"none",color:"rgba(16,185,129,.6)",cursor:"pointer",fontSize:13,padding:0,lineHeight:1,marginLeft:2}}
-                title={`Remove ${id} from registry`}
-              >×</button>
+              <button onClick={()=>onRemove(id)} style={{background:"none",border:"none",color:"rgba(16,185,129,.6)",cursor:"pointer",fontSize:13,padding:0,lineHeight:1,marginLeft:2}} title={`Remove ${id}`}>×</button>
             </div>
           ))}
         </div>
@@ -789,7 +655,7 @@ function EmptyState({onLoad}){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// COMPONENT: SummaryStats — Explainable Risk Score Tooltip
+// COMPONENT: SummaryStats
 // ═══════════════════════════════════════════════════════════════════════════════
 function SummaryStats({txCount,nodeCount,volume,pats}){
   const score=riskScore(pats),rc=riskColor(score),rl=riskLabel(score);
@@ -880,6 +746,33 @@ function InsightBanner({insights,pats,nodes}){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// COMPONENT: FindingCard (Accordion pattern to save vertical space)
+// ═══════════════════════════════════════════════════════════════════════════════
+function FindingCard({ ins, index }) {
+  const [expanded, setExpanded] = useState(index === 0); 
+  return (
+    <div className="rt-finding rt-card" style={{marginBottom:7,padding:"9px 10px",borderRadius:6,background:"var(--bg-r)",borderLeft:`3px solid ${ins.severity.color}`,animationDelay:`${index*60}ms`}}>
+      <button onClick={() => setExpanded(!expanded)} style={{width:"100%", background:"none", border:"none", padding:0, cursor:"pointer", textAlign:"left", outline:"none"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:3}}>
+          <span style={{fontSize:8,letterSpacing:"0.16em",color:ins.severity.color,fontWeight:700,fontFamily:"'Rajdhani',sans-serif"}}>{ins.severity.label}</span>
+          <div style={{display:"flex", alignItems:"center", gap: 6}}>
+            <span style={{fontSize:8,color:"var(--tx3)",fontFamily:"'JetBrains Mono',monospace"}}>{ins.code}</span>
+            <span style={{fontSize:9,color:"var(--tx3)"}}>{expanded ? "▲" : "▼"}</span>
+          </div>
+        </div>
+        <div style={{fontSize:11,fontWeight:600,color:"var(--tx1)",marginBottom:expanded?6:0,lineHeight:1.3,transition:"margin 0.2s"}}>{ins.title}</div>
+      </button>
+      {expanded && (
+        <div style={{animation:"rt-glow-in 0.2s ease both"}}>
+          <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.6,marginBottom:ins.actions.length?6:0}}>{ins.detail}</div>
+          {ins.actions.length>0&&<div style={{fontSize:9,color:"var(--tx3)",lineHeight:1.9,borderTop:"1px solid var(--b0)",paddingTop:6}}>{ins.actions.map((a,j)=><div key={j} style={{display:"flex",gap:4}}><span style={{color:ins.severity.color,flexShrink:0}}>›</span><span>{a}</span></div>)}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // COMPONENT: SliderPanel + SliderRow
 // ═══════════════════════════════════════════════════════════════════════════════
 function SliderPanel({icon,label,right,hidden=0,children}){
@@ -905,9 +798,6 @@ function SliderRow({label,value,min,max,step,accent,onChange}){
   );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// COMPONENT: TimelineSlider
-// ═══════════════════════════════════════════════════════════════════════════════
 function TimelineSlider({transactions,linkRef,nodeRef}){
   const stamps=transactions.map(t=>t.timestamp?new Date(t.timestamp).getTime():null).filter(Boolean).sort((a,b)=>a-b);
   const[range,setRange]=useState([0,100]);const[hidden,setHidden]=useState(0);
@@ -925,9 +815,6 @@ function TimelineSlider({transactions,linkRef,nodeRef}){
   );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// COMPONENT: AmountSlider
-// ═══════════════════════════════════════════════════════════════════════════════
 function AmountSlider({maxAmount,linkRef,nodeRef}){
   const[minAmt,setMinAmt]=useState(0);const[hidden,setHidden]=useState(0);
   const max=Math.max(maxAmount,1);
@@ -1321,35 +1208,37 @@ export default function RingTrace(){
             </div>
           )}
 
-          {/* Upload zone */}
+          {/* Dynamic Upload Zone - Shrinks when data is loaded */}
           <div style={{padding:"12px 14px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
-            <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:8,fontFamily:"'Rajdhani',sans-serif"}}>Data Source</div>
-            <div onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)} onDrop={onDrop} onClick={()=>document.getElementById("rt-f").click()} style={{border:`1.5px dashed ${dragging?"#00d4ff":"var(--b1)"}`,borderRadius:7,padding:"13px 10px",textAlign:"center",cursor:"pointer",background:dragging?"rgba(0,212,255,.05)":"transparent",transition:"all .2s"}}>
-              <div style={{fontSize:18,color:"var(--b1)",marginBottom:4}}>⬆</div>
-              <div style={{fontSize:11,color:"var(--tx2)",lineHeight:1.6}}>Drop CSV or click to browse</div>
-              <div style={{fontSize:9,color:"var(--tx3)",marginTop:3,fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>M-PESA · EQUITY · KCB · AIRTEL</div>
-            </div>
             <input id="rt-f" type="file" accept=".csv,.txt" style={{display:"none"}} onChange={onFile}/>
-            <button className="rt-btn" onClick={()=>load(SAMPLE_CSV,null)} style={{marginTop:7,width:"100%",background:"rgba(0,212,255,.04)",border:"1px solid rgba(0,212,255,.18)",borderRadius:5,padding:"6px 0",fontSize:10,color:"#00d4ff",cursor:"pointer",letterSpacing:"0.1em",fontFamily:"'Rajdhani',sans-serif",fontWeight:600}}>▶ LOAD DEMO</button>
+            
+            {!gd ? (
+              <>
+                <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:8,fontFamily:"'Rajdhani',sans-serif"}}>Data Source</div>
+                <div onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)} onDrop={onDrop} onClick={()=>document.getElementById("rt-f").click()} style={{border:`1.5px dashed ${dragging?"#00d4ff":"var(--b1)"}`,borderRadius:7,padding:"13px 10px",textAlign:"center",cursor:"pointer",background:dragging?"rgba(0,212,255,.05)":"transparent",transition:"all .2s"}}>
+                  <div style={{fontSize:18,color:"var(--b1)",marginBottom:4}}>⬆</div>
+                  <div style={{fontSize:11,color:"var(--tx2)",lineHeight:1.6}}>Drop CSV or click to browse</div>
+                  <div style={{fontSize:9,color:"var(--tx3)",marginTop:3,fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>M-PESA · EQUITY · KCB · AIRTEL</div>
+                </div>
+                <button className="rt-btn" onClick={()=>load(SAMPLE_CSV,null)} style={{marginTop:7,width:"100%",background:"rgba(0,212,255,.04)",border:"1px solid rgba(0,212,255,.18)",borderRadius:5,padding:"6px 0",fontSize:10,color:"#00d4ff",cursor:"pointer",letterSpacing:"0.1em",fontFamily:"'Rajdhani',sans-serif",fontWeight:600}}>▶ LOAD DEMO</button>
+              </>
+            ) : (
+              <div style={{display:"flex", alignItems:"center", justifyContent:"space-between"}}>
+                <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif"}}>Data Source</div>
+                <button className="rt-btn" onClick={()=>document.getElementById("rt-f").click()} style={{padding:"4px 10px",background:"none",border:"1px solid var(--b1)",borderRadius:4,color:"var(--tx2)",fontSize:9,cursor:"pointer",fontFamily:"'JetBrains Mono',monospace"}}>⬆ NEW FILE</button>
+              </div>
+            )}
           </div>
 
-          {/* PIECE 1: Trust Registry UI — always visible in sidebar */}
-          <TrustRegistry trustedEntities={trustedEntities} onAdd={handleAddTrusted} onRemove={handleRemoveTrusted}/>
+          {/* Trust Registry - Collapses automatically during analysis */}
+          <TrustRegistry trustedEntities={trustedEntities} onAdd={handleAddTrusted} onRemove={handleRemoveTrusted} isLoaded={!!gd} />
 
-          {/* Findings */}
+          {/* Findings with Accordion UI */}
           {insights.length>0&&(
             <div style={{padding:"12px 14px",flex:1,overflowY:"auto",display:"flex",flexDirection:"column",gap:0}}>
               <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:9,fontFamily:"'Rajdhani',sans-serif"}}>Findings</div>
               {insights.map((ins,i)=>(
-                <div key={i} className="rt-finding rt-card" style={{marginBottom:7,padding:"9px 10px",borderRadius:6,background:"var(--bg-r)",borderLeft:`3px solid ${ins.severity.color}`,animationDelay:`${i*60}ms`}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:3}}>
-                    <span style={{fontSize:8,letterSpacing:"0.16em",color:ins.severity.color,fontWeight:700,fontFamily:"'Rajdhani',sans-serif"}}>{ins.severity.label}</span>
-                    <span style={{fontSize:8,color:"var(--tx3)",fontFamily:"'JetBrains Mono',monospace"}}>{ins.code}</span>
-                  </div>
-                  <div style={{fontSize:11,fontWeight:600,color:"var(--tx1)",marginBottom:5,lineHeight:1.3}}>{ins.title}</div>
-                  <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.6,marginBottom:ins.actions.length?6:0}}>{ins.detail}</div>
-                  {ins.actions.length>0&&<div style={{fontSize:9,color:"var(--tx3)",lineHeight:1.9}}>{ins.actions.map((a,j)=><div key={j} style={{display:"flex",gap:4}}><span style={{color:ins.severity.color,flexShrink:0}}>›</span><span>{a}</span></div>)}</div>}
-                </div>
+                <FindingCard key={i} ins={ins} index={i} />
               ))}
             </div>
           )}
