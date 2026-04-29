@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, Fragment } from "react";
 import * as d3 from "d3";
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -55,14 +55,14 @@ const GLOBAL_CSS = `
 //
 // Key upgrades over v1:
 //  U1  Broader alias matching — "Receipt Number" ≠ "receipt no" ≠ failure
-//  U2  Index -1 safety       — missing columns degrade gracefully, never crash
-//  U3  Paybill/Till regex    — pulls 5-8 digit IDs from Details field
-//  U4  Stable entity hash    — word-sorted djb2 so "KPLC" == "KPLC LTD"
-//  U5  Entity normalisation  — strips LTD / PLC / LIMITED / TRANSFER TO
-//  U6  Deduplication Set     — re-uploading same file never doubles Risk Score
-//  U7  Metadata preservation — rawDetails on each tx for node click panel
-//  U8  Provider fallback     — "MOBILE_MONEY" / "BANK" when unknown
-//  U9  Bank dual-column      — separate Credit / Debit cols → directional arrows
+//  U2  Index -1 safety        — missing columns degrade gracefully, never crash
+//  U3  Paybill/Till regex     — pulls 5-8 digit IDs from Details field
+//  U4  Stable entity hash     — word-sorted djb2 so "KPLC" == "KPLC LTD"
+//  U5  Entity normalisation   — strips LTD / PLC / LIMITED / TRANSFER TO
+//  U6  Deduplication Set      — re-uploading same file never doubles Risk Score
+//  U7  Metadata preservation  — rawDetails on each tx for node click panel
+//  U8  Provider fallback      — "MOBILE_MONEY" / "BANK" when unknown
+//  U9  Bank dual-column       — separate Credit / Debit cols → directional arrows
 //  U10 Messy CSV resilience  — BOM strip, semicolons → commas, blank row skip
 //  U11 Descriptive errors    — tells user exactly which column was missing
 //  U12 Bank header detection — KCB/Equity/Co-op skip wizard automatically
@@ -103,22 +103,49 @@ function extractCounterparty(details){
   return"ENT_"+stableEntityHash(d);
 }
 
-// ── Column alias map — broad enough to cover real-world header variations ────
+// ── Column alias map — covers real-world header variations + SACCO language ──
+// C1 (Change 1): SACCO alias dictionary expansion.
+// SACCO files use member_name/account_name for sender, counterparty for receiver,
+// txn_amount/amount_kes for amount. These are now first-class aliases so the
+// engine builds the graph with real human names (COLLINS N MAINA) without
+// triggering the manual mapping wizard or anonymising to BANK_XXXXXX.
 const COL_ALIASES={
   timestamp:["timestamp","date","completion time","transaction date","txn date",
              "created_at","value date","time","date/time","posting date",
-             "entry date","book date","trans date","tarehe","wakati"],
+             "entry date","book date","trans date","trans_date","value_date",
+             "posting_date","tarehe","wakati","tran date","tran_date"],
   sender:   ["sender","from","source","payer","originator","debit account",
              "from account","from_account","paid out by","debited from",
-             "sending account","account debited","mtumaji","anatuma","kutoka"],
+             "sending account","account debited","mtumaji","anatuma","kutoka",
+             // SACCO / co-operative ledger aliases (C1)
+             "member_name","member name","account_name","account name",
+             "full_name","full name","member_no","member no","account_no",
+             "account no","member id","accountholder","account holder",
+             "depositor","drawer","applicant","loan_member","loan member"],
   receiver: ["receiver","to","destination","payee","beneficiary","credit account",
              "to account","to_account","recipient","paid to","credited to",
-             "receiving account","account credited","mpokeaji","anapokea","kwenda"],
+             "receiving account","account credited","mpokeaji","anapokea","kwenda",
+             // SACCO / co-operative ledger aliases (C1)
+             "counterparty","counter_party","counter party","beneficiary_name",
+             "beneficiary name","recipient_name","recipient name","payee_name",
+             "payee name","creditor","payable to","receiving_member",
+             "receiving member","destination_account","destination account"],
   amount:   ["amount","transaction amount","value","paid in (kes)","paid in",
-             "withdrawn (kes)","withdrawn","trans amount","kiasi","jumla"],
+             "withdrawn (kes)","withdrawn","trans amount","kiasi","jumla",
+             // SACCO / ledger aliases (C1)
+             "txn_amount","txn amount","amount_kes","amount kes","loan_amount",
+             "loan amount","repayment","repayment_amount","repayment amount",
+             "principal","disbursement","disbursement_amount","net amount",
+             "net_amount","gross amount","gross_amount"],
   credit:   ["credit","credit amount","cr amount","(cr)","money in","cr","credit (kes)"],
   debit:    ["debit","debit amount","dr amount","(dr)","money out","dr","debit (kes)"],
-  channel:  ["channel","transaction type","type","method","platform","payment method","njia","aina"],
+  channel:  ["channel","transaction type","type","method","platform","payment method",
+             "njia","aina","mode","payment_mode","payment mode","trans type",
+             "transaction_type"],
+  // C4: explicit transaction id for U6 dedup on time-blind data
+  id:       ["id","transaction id","transaction_id","txn id","txn_id",
+             "receipt no","receipt no.","receipt","reference","ref","ref no",
+             "ref_no","trans ref","trans_ref","reference no","reference_no"],
 };
 
 function detectCols(headers){
@@ -137,24 +164,29 @@ function hasCol(lo,keys){return lo.some(h=>keys.some(k=>h.includes(k)));}
 
 function sniffFormat(headers){
   const lo=headers.map(h=>h.toLowerCase().trim());
-  // M-Pesa: "receipt" keyword + "details" / "paid in" / "withdrawn"
+  
+  // 1. Detect M-Pesa
   const isMpesa=(hasCol(lo,["receipt no","receipt"])&&hasCol(lo,["details","paid in","withdrawn"]));
-  // Airtel: "transaction id" + "description"/"narration" + credit/debit
+  
+  // 2. Detect Airtel
   const isAirtel=(hasCol(lo,["transaction id","trans id"])&&hasCol(lo,["description","details","narration"]));
-  // Bank (KCB/Equity/Co-op/Standard): date + description/narration + credit OR debit col
+  
+  // 3. Detect Generic/SACCO Ledger (Do this BEFORE checking for Bank)
+  const colMap=detectCols(headers);
+  const isGeneric=(colMap.sender!==undefined&&colMap.receiver!==undefined&&
+                   (colMap.amount!==undefined||colMap.credit!==undefined||colMap.debit!==undefined));
+
+  // 4. Detect Personal Bank Statement (Only if it's NOT a generic/SACCO ledger)
   const isBank=(
+    !isGeneric && // <-- THIS IS THE CRITICAL FIX
     hasCol(lo,["date","posting date","value date","entry date","trans date"])&&
     hasCol(lo,["description","narration","particulars","transaction details","remarks"])&&
     (hasCol(lo,["credit","credit amount","cr amount","(cr)","money in"])||
      hasCol(lo,["debit","debit amount","dr amount","(dr)","money out"]))
   );
-  // Generic ledger: explicit sender + receiver + amount
-  const colMap=detectCols(headers);
-  const isGeneric=(colMap.sender!==undefined&&colMap.receiver!==undefined&&
-                   (colMap.amount!==undefined||colMap.credit!==undefined));
+
   return{isMpesa,isAirtel,isMobileMoney:isMpesa||isAirtel,isBank,isGeneric,colMap,lo};
 }
-
 // U12: detectColsWithConfidence — wizard only fires if truly unrecognisable
 function detectColsWithConfidence(headers){
   const{isMobileMoney,isBank,isGeneric,colMap}=sniffFormat(headers);
@@ -243,6 +275,10 @@ function findDataStart(lines){
     if((l.includes("sender")&&l.includes("receiver"))||
        (l.includes("from")&&l.includes("to")&&l.includes("amount"))||
        l.includes("transaction date"))return i;
+    // SACCO ledger: member_name / account_name / counterparty headers (C1)
+    if((l.includes("member_name")||l.includes("member name")||l.includes("account_name")||l.includes("account name"))&&
+       (l.includes("counterparty")||l.includes("amount")||l.includes("txn_amount")||l.includes("txn amount")))return i;
+    if((l.includes("member")&&l.includes("counterparty"))||(l.includes("accountholder")&&l.includes("amount")))return i;
     // Fallback: line has ≥4 comma-separated fields and contains "date"
     if(l.split(",").length>=4&&l.includes("date"))return i;
   }
@@ -261,10 +297,14 @@ function rowsFromCSV(raw){
 }
 
 // ── Core transaction builder — three paths: Mobile Money / Bank / Generic ────
+// C5: Returns {txs, reasons} so the auditor can see WHY each row was dropped
+//     (instead of a mysterious aggregate "Rows Cleaned" number).
 function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
   const{isMpesa,isAirtel,isMobileMoney,isBank,lo}=sniffFormat(headers);
   const seenTx=new Set(); // U6: deduplication
   const txs=[];
+  // C5: per-reason audit buckets
+  const reasons={bad_timestamp:0,missing_party:0,zero_amount:0,below_min:0,duplicate:0,bad_details:0};
 
   // ── PATH 1: Mobile Money (M-Pesa & Airtel) ───────────────────────────────
   // Works exactly as v7 but now with U2 safety, U3 paybill regex, U6 dedup, U7 metadata
@@ -291,16 +331,20 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       const ts=normDate(v[tI]);
       const pi=piI!==-1?normAmount(v[piI]):0;
       const wd=wI !==-1?normAmount(v[wI]):0;
-      if(!details||(!pi&&!wd))return;
+      if(!details){reasons.bad_details++;return;}
+      if(!pi&&!wd){reasons.zero_amount++;return;}
       // U3: extract counterparty with paybill/till intelligence
       const cp=extractCounterparty(details);
-      if(!cp)return;
+      if(!cp){reasons.bad_details++;return;}
       const channelName=(chI!==-1&&v[chI])?v[chI].toUpperCase():provider;
       const push=(amt,s,r)=>{
-        if(amt<Math.max(1,minAmount))return;
-        // U6: dedup key — use ts+amt+s+r (NOT rowIndex so re-upload is safe)
-        const dk=`${ts}|${amt}|${s}|${r}`;
-        if(seenTx.has(dk))return;
+        if(amt<=0){reasons.zero_amount++;return;}
+        if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
+        // C4: U6 dedup — append row index so identical-amount same-second
+        // legitimate repeats survive (e.g., M-Pesa retries / structuring bursts).
+        // Per-file row order is stable, so re-uploads still dedup correctly.
+        const dk=`${ts}|${amt}|${s}|${r}|${ri}`;
+        if(seenTx.has(dk)){reasons.duplicate++;return;}
         seenTx.add(dk);
         txs.push({timestamp:ts,sender:s,receiver:r,amount:amt,channel:channelName,
                   meta:{rawDetails:details,row:ri}}); // U7: metadata
@@ -309,7 +353,7 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       push(wd,"MY_ACCOUNT",cp);
     });
     if(!txs.length)throw new Error(`Mobile money file parsed but 0 transactions found above KES ${minAmount.toLocaleString()}. Check the Min KES filter or verify the file has transaction rows.`);
-    return txs;
+    return{txs,reasons};
   }
 
   // ── PATH 2: Bank Statement (KCB / Equity / Co-op / Standard Chartered) ───
@@ -345,17 +389,19 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       rows.forEach((v,ri)=>{
         const ts=normDate(v[tI]);
         const rawDesc=(v[descI]||"").trim();
-        if(!ts||!rawDesc)return; // skip rows with no date or no description
+        if(!ts){reasons.bad_timestamp++;return;}
+        if(!rawDesc){reasons.bad_details++;return;}
         // U5: normalise entity name before hashing — strip corporate suffixes
         const entId="BANK_"+stableEntityHash(rawDesc);
         const crAmt=crI!==-1?normAmount(v[crI]):0;
         const drAmt=drI!==-1?normAmount(v[drI]):0;
         const push=(amt,s,r)=>{
-          if(amt<Math.max(1,minAmount))return;
-          // U6: use ref if available, else ts+amt+s+r
+          if(amt<=0){reasons.zero_amount++;return;}
+          if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
+          // U6: use ref if available, else ts+amt+s+r+ri (C4 hardening)
           const refVal=refI!==-1?(v[refI]||""):"";
-          const dk=`${ts}|${amt}|${s}|${r}|${refVal}`;
-          if(seenTx.has(dk))return;
+          const dk=`${ts}|${amt}|${s}|${r}|${refVal||ri}`;
+          if(seenTx.has(dk)){reasons.duplicate++;return;}
           seenTx.add(dk);
           txs.push({timestamp:ts,sender:s,receiver:r,amount:amt,channel:bankName,
                     meta:{rawDetails:rawDesc,row:ri}}); // U7
@@ -375,7 +421,7 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
           else push(singleAmt,entId,"MY_ACCOUNT"); // assume inbound if ambiguous
         }
       });
-      if(txs.length>0)return txs;
+      if(txs.length>0)return{txs,reasons};
       // If 0 results from bank path, fall through to generic — don't throw yet
     }
   }
@@ -396,19 +442,30 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
     const ts=colMap.timestamp!==undefined?normDate(v[colMap.timestamp]):null;
     const sender=(v[colMap.sender]||"").trim();
     const receiver=(v[colMap.receiver]||"").trim();
-    if(!sender||!receiver||sender===receiver)return;
-    let amt=0;
-    if(colMap.amount!==undefined)amt=normAmount(v[colMap.amount]);
-    else if(colMap.credit!==undefined)amt=normAmount(v[colMap.credit]);
-    else if(colMap.debit!==undefined)amt=normAmount(v[colMap.debit]);
-    if(amt<Math.max(1,minAmount))return;
+    if(!sender||!receiver||sender===receiver){reasons.missing_party++;return;}
+    let amt = 0;
+      if (colMap.amount !== undefined) {
+        amt = normAmount(v[colMap.amount]);
+      } else {
+        // SACCOs split amounts. Read both columns and take the one that isn't zero.
+        const cr = colMap.credit !== undefined ? normAmount(v[colMap.credit]) : 0;
+        const dr = colMap.debit !== undefined ? normAmount(v[colMap.debit]) : 0;
+        amt = Math.max(cr, dr);
+      }
+    if(amt<=0){reasons.zero_amount++;return;}
+    if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
     const channel=colMap.channel!==undefined?(v[colMap.channel]||"MPESA").trim().toUpperCase():"MPESA";
-    const dk=`${ts}|${amt}|${sender}|${receiver}`;
-    if(seenTx.has(dk))return; // U6
+    // C4: U6 patch for time-blind data — include explicit transaction id when
+    // present, otherwise the row index. This stops same-day same-amount
+    // structuring bursts (the EXACT signal we want to catch) from being
+    // collapsed to one row when the timestamp lacks hour/minute precision.
+    const refVal = colMap.id !== undefined ? (v[colMap.id] || "") : "";
+    const dk=`${ts}|${amt}|${sender}|${receiver}|${refVal||ri}`;
+    if(seenTx.has(dk)){reasons.duplicate++;return;} // U6
     seenTx.add(dk);
     txs.push({timestamp:ts,sender,receiver,amount:amt,channel,meta:{rawDetails:"",row:ri}}); // U7
   });
-  return txs.filter(tx=>tx.amount>0);
+  return{txs:txs.filter(tx=>tx.amount>0),reasons};
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -416,13 +473,16 @@ function normalizeCSV(raw,minAmount=0){
   const{headers,rows}=rowsFromCSV(raw);
   const{confident,colMap}=detectColsWithConfidence(headers);
   if(!confident)throw new Error("__WIZARD__");
-  const txs=buildTxsFromMapping(headers,rows,colMap,minAmount);
+  const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmount);
   if(!txs.length)throw new Error(
     `No valid transactions found above KES ${minAmount.toLocaleString()}. ` +
     `If using the Min KES filter, try lowering it. ` +
     `If this is a bank statement, ensure you exported the transaction list (not a summary page).`
   );
-  return txs;
+  const totalDetected=rows.length;
+  const processed=txs.length;
+  const skipped=Math.max(0,totalDetected-processed);
+  return{txs,stats:{totalDetected,processed,skipped,reasons}};
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -473,22 +533,40 @@ function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
   const hubs        =new Set([...allHubs].filter(id=>!trustedEntities.has(id)));   // Bucket A — fires RT-002
   const verifiedHubs=new Set([...allHubs].filter(id=> trustedEntities.has(id)));  // Bucket B — exempted
 
+  // ── C2: Time-blind degradation ───────────────────────────────────────────────
+  // SACCO ledgers often export date-only columns (2026-01-15 with no HH:MM:SS).
+  // JavaScript parses these as midnight UTC → every transaction appears at the
+  // same millisecond → RT-003 would flag every account as a velocity burst.
+  // FIX: sample up to 50 timestamps. If NONE have a non-midnight time component,
+  // we are working with date-only data. Set hasPreciseTime = false and skip
+  // RT-003 entirely. RT-001 (cycles) and RT-004 (collusion) still run normally.
+  const stampSample=txs.filter(tx=>tx.timestamp).slice(0,50);
+  const hasPreciseTime=stampSample.length===0||stampSample.some(tx=>{
+    const d=new Date(tx.timestamp);
+    return d.getHours()!==0||d.getMinutes()!==0||d.getSeconds()!==0;
+  });
+
   const pm=new Map();
-  txs.forEach(tx=>{
-    if(!tx.timestamp)return;const t=new Date(tx.timestamp).getTime();if(isNaN(t))return;
-    const k=`${tx.sender}→${tx.receiver}`;if(!pm.has(k))pm.set(k,[]);pm.get(k).push({t,amount:tx.amount||0});
-  });
   const velocityNodes=new Set(),velocityPairs=[];
-  pm.forEach((ents,pair)=>{
-    ents.sort((a,b)=>a.t-b.t);let best={count:0,si:0,ei:0},j=0;
-    for(let i=0;i<ents.length;i++){while(j<ents.length&&ents[j].t-ents[i].t<=5*60*1000)j++;if(j-i>best.count)best={count:j-i,si:i,ei:j-1};}
-    if(best.count>=3){
-      const[from,to]=pair.split("→");velocityNodes.add(from);velocityNodes.add(to);
-      const amounts=ents.slice(best.si,best.ei+1).map(e=>e.amount);
-      const maxA=Math.max(...amounts),minA=Math.min(...amounts);
-      velocityPairs.push({pair,from,to,count:best.count,amounts,timeSpanMs:ents[best.ei].t-ents[best.si].t,isUniform:maxA>0&&(maxA-minA)/maxA<0.05});
-    }
-  });
+
+  // ── RT-003: only run when timestamps carry actual time precision ─────────────
+  if(hasPreciseTime){
+    txs.forEach(tx=>{
+      if(!tx.timestamp)return;const t=new Date(tx.timestamp).getTime();if(isNaN(t))return;
+      const k=`${tx.sender}→${tx.receiver}`;if(!pm.has(k))pm.set(k,[]);pm.get(k).push({t,amount:tx.amount||0});
+    });
+    pm.forEach((ents,pair)=>{
+      ents.sort((a,b)=>a.t-b.t);let best={count:0,si:0,ei:0},j=0;
+      for(let i=0;i<ents.length;i++){while(j<ents.length&&ents[j].t-ents[i].t<=5*60*1000)j++;if(j-i>best.count)best={count:j-i,si:i,ei:j-1};}
+      if(best.count>=3){
+        const[from,to]=pair.split("→");velocityNodes.add(from);velocityNodes.add(to);
+        const amounts=ents.slice(best.si,best.ei+1).map(e=>e.amount);
+        const maxA=Math.max(...amounts),minA=Math.min(...amounts);
+        velocityPairs.push({pair,from,to,count:best.count,amounts,timeSpanMs:ents[best.ei].t-ents[best.si].t,isUniform:maxA>0&&(maxA-minA)/maxA<0.05});
+      }
+    });
+  }
+  // hasPreciseTime is exposed so the Insight Banner can note when RT-003 was skipped
 
   const adj=new Map(nodes.map(n=>[n.id,[]]));
   edges.forEach(e=>adj.get(e.source)?.push(e.target));
@@ -520,7 +598,7 @@ function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
     });
   });
 
-  return{hubs,verifiedHubs,velocityNodes,velocityPairs,cycles,collusionNodes};
+  return{hubs,verifiedHubs,velocityNodes,velocityPairs,cycles,collusionNodes,hasPreciseTime};
 }
 
 function computeSniperSet(nodes,edges,pats){
@@ -553,6 +631,10 @@ function buildInsights(pats,nodes,edges,txs){
   if(pats.verifiedHubs&&pats.verifiedHubs.size>0){const sample=[...pats.verifiedHubs].slice(0,3).join(", ");ins.push({code:"VE-001",severity:SEV.VERIFIED,title:"Verified Corporate Entities Identified",detail:`${pats.verifiedHubs.size} high-volume hub account(s) were matched against your Trusted Entity Registry and exempted from RT-002 scoring. These entities appear to be legitimate institutions. Entity IDs: ${sample}${pats.verifiedHubs.size>3?"…":""}.`,recommendation:"Confirm the Paybill/Till numbers in the registry match official CBK or Safaricom registration records.",regulatory:"CBK PSP Licensing; POCAMLA 2009 S.3 (Know Your Customer)",actions:["Confirm registry entries against official CBK records","Retain registry log as audit documentation"]});}
   if(pats.velocityPairs.length>0){const top=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];const uni=pats.velocityPairs.filter(p=>p.isUniform).length;const tot=pats.velocityPairs.reduce((s,p)=>s+p.amounts.reduce((a,b)=>a+b,0),0);ins.push({code:"RT-003",severity:SEV.HIGH,title:"Velocity Structuring Detected",detail:`${pats.velocityPairs.length} pair(s) burst ${top.count}+ transfers in ${Math.round(top.timeSpanMs/60000)} min. ${uni>0?`${uni} pair(s) used near-identical amounts. `:""}Combined: KES ${(tot/1000).toFixed(0)}K.`,recommendation:"Aggregate burst totals. Any pair ≥ KES 1,000,000 triggers mandatory CTR filing.",regulatory:"POCAMLA 2009 S.44 (Structuring); CBK FRC CTR — KES 1,000,000 threshold",actions:["Aggregate burst totals for CTR","Check sender for multiple registrations","Review 90-day history","File STR if structuring intent evident"]});}
   if(!ins.length){ins.push({code:"RT-000",severity:SEV.CLEAN,title:"No Structural Anomalies Detected",detail:`No circular flows, unverified hubs, collusion patterns, or velocity bursts found across ${txs.length} transaction(s) and ${nodes.length} account(s). Network topology appears structurally normal.`,recommendation:"Manually review any single transaction ≥ KES 1,000,000 (CTR threshold).",regulatory:"CBK FRC CTR — KES 1,000,000 threshold",actions:["Review transactions ≥ KES 1,000,000","Confirm sanctions screening complete"]});}
+  // C2: If RT-003 was suppressed due to date-only data, inject an informational notice
+  if(pats.hasPreciseTime===false&&!ins.some(i=>i.code==="RT-003")){
+    ins.push({code:"RT-003-SKIP",severity:{label:"INFO",color:"#5b84b1",order:4},title:"Velocity Check Paused — Date-Only Data",detail:`This dataset contains date-level timestamps only (no hour/minute precision). The RT-003 Velocity Structuring detector has been automatically paused to prevent false positives from all transactions appearing at midnight. If your source system supports time-level exports, re-export with HH:MM:SS for full RT-003 coverage.`,recommendation:"Export transaction data with timestamp precision (HH:MM:SS) to enable velocity analysis.",regulatory:"POCAMLA 2009 S.44 (Structuring) — RT-003 applicable when time data is available",actions:["Re-export CSV with timestamp precision","Re-upload to enable RT-003 velocity detection"]});
+  }
   return ins.sort((a,b)=>a.severity.order-b.severity.order);
 }
 
@@ -1002,6 +1084,8 @@ export default function RingTrace(){
   const[wizardData,setWizardData]=useState(null);
   const[fullscreen,setFullscreen]=useState(false);
   const[sniperMode,setSniperMode]=useState(false);
+  const[ingestStats,setIngestStats]=useState(null);
+  const[logExpanded,setLogExpanded]=useState(false);
   // PIECE 2: Dynamic Memory — trustedEntities drives the engine intercept
   const[trustedEntities,setTrustedEntities]=useState(new Set());
 
@@ -1048,7 +1132,8 @@ export default function RingTrace(){
   useEffect(()=>{
     if(rawCsvRef.current){
       try{
-        const txs=normalizeCSV(rawCsvRef.current,minAmountRef.current);
+        const{txs,stats}=normalizeCSV(rawCsvRef.current,minAmountRef.current);
+        setIngestStats(stats);
         if(txs.length){const{nodes,edges}=buildGraph(txs);const p=detectPatterns(txs,nodes,edges,trustedEntities);setGd({nodes,edges,txs});setPats(p);setInsights(buildInsights(p,nodes,edges,txs));setSel(null);}
       }catch{}
     }
@@ -1058,7 +1143,8 @@ export default function RingTrace(){
     if(file){const v=validateFile(file,csv);v.errors.forEach(e=>addToast(e,"error"));v.warnings.forEach(w=>addToast(w,"warning"));if(!v.valid)return;}
     rawCsvRef.current=csv;
     try{
-      const txs=normalizeCSV(csv,minAmountRef.current);
+      const{txs,stats}=normalizeCSV(csv,minAmountRef.current);
+      setIngestStats(stats);
       if(!txs.length){addToast(`No transactions above KES ${minAmountRef.current.toLocaleString()}. Lower the Min KES filter.`,"warning");return;}
       applyAnalysis(txs,trustedEntities);
     }catch(e){
@@ -1069,7 +1155,7 @@ export default function RingTrace(){
 
   const handleWizardConfirm=useCallback(colMap=>{
     setWizardData(null);
-    try{const{headers,rows}=rowsFromCSV(rawCsvRef.current);const txs=buildTxsFromMapping(headers,rows,colMap,minAmountRef.current);if(!txs.length){addToast("No valid transactions found with that mapping.","error");return;}addToast(`Mapping confirmed. Loaded ${txs.length.toLocaleString()} transaction(s).`,"warning");applyAnalysis(txs,trustedEntities);}
+    try{const{headers,rows}=rowsFromCSV(rawCsvRef.current);const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmountRef.current);if(!txs.length){addToast("No valid transactions found with that mapping.","error");return;}setIngestStats({totalDetected:rows.length,processed:txs.length,skipped:Math.max(0,rows.length-txs.length),reasons});addToast(`Mapping confirmed. Loaded ${txs.length.toLocaleString()} transaction(s).`,"warning");applyAnalysis(txs,trustedEntities);}
     catch(e){addToast("Mapping error: "+e.message,"error");}
   },[addToast,applyAnalysis,trustedEntities]);
 
@@ -1189,6 +1275,51 @@ export default function RingTrace(){
         {/* Sidebar */}
         <div className="rt-sidebar" style={{width:fullscreen?0:268,opacity:fullscreen?0:1,background:"var(--bg-s)",borderRight:"1px solid var(--b0)",display:"flex",flexDirection:"column",overflow:"hidden",flexShrink:0,pointerEvents:fullscreen?"none":"auto"}}>
           {gd&&pats&&<SummaryStats txCount={gd.txs.length} nodeCount={gd.nodes.length} volume={gd.txs.reduce((s,t)=>s+(t.amount||0),0)} pats={pats}/>}
+          {/* Collapsible Ingestion Diagnostics Panel */}
+          {ingestStats && ingestStats.skipped > 0 && (
+            <div style={{borderBottom:"1px solid var(--b0)", background: logExpanded ? "linear-gradient(180deg,rgba(16,185,129,.06),transparent)" : "transparent", flexShrink:0, transition:"all 0.2s"}}>
+              
+              {/* Header (Always Visible, Click to Toggle) */}
+              <button onClick={() => setLogExpanded(!logExpanded)} style={{width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", padding:"10px 14px", background:"none", border:"none", cursor:"pointer"}}>
+                <div style={{display:"flex", alignItems:"center", gap:6}}>
+                  <div style={{width:6, height:6, borderRadius:"50%", background:"var(--green)", boxShadow: logExpanded ? "0 0 6px var(--green)" : "none"}}/>
+                  <div style={{fontSize:9, letterSpacing:"0.18em", textTransform:"uppercase", color: logExpanded ? "var(--green)" : "var(--tx2)", fontFamily:"'Rajdhani',sans-serif", fontWeight:700, transition:"color 0.2s"}}>Data Cleaning Active</div>
+                </div>
+                <div style={{fontSize:10, color:"var(--tx3)"}}>{logExpanded ? "▲" : "▼"}</div>
+              </button>
+
+              {/* Body (Only visible when logExpanded is true) */}
+              {logExpanded && (
+                <div className="rt-card" style={{padding:"0 14px 12px 14px"}}>
+                  <div style={{display:"grid", gridTemplateColumns:"1fr auto", rowGap:4, fontSize:11, fontFamily:"'JetBrains Mono',monospace"}}>
+                    <span style={{color:"var(--tx2)"}}>Rows Detected</span><span style={{color:"var(--tx1)", textAlign:"right"}}>{ingestStats.totalDetected.toLocaleString()}</span>
+                    <span style={{color:"var(--tx2)"}}>Valid Transactions</span><span style={{color:"var(--cyan)", textAlign:"right"}}>{ingestStats.processed.toLocaleString()}</span>
+                    <span style={{color:"var(--tx2)"}}>Rows Cleaned</span><span style={{color:"var(--amber)", textAlign:"right"}}>{ingestStats.skipped.toLocaleString()}</span>
+                  </div>
+                  
+                  {ingestStats.reasons && (() => {
+                    const labels = { duplicate:"Exact duplicates", below_min:"Below Min KES", zero_amount:"Zero / invalid amount", bad_timestamp:"Unparseable date", missing_party:"Missing sender/receiver", bad_details:"Missing description" };
+                    const rows = Object.entries(ingestStats.reasons).filter(([,n]) => n > 0).sort((a,b) => b[1] - a[1]);
+                    if (!rows.length) return null;
+                    return (
+                      <div style={{marginTop:10, paddingTop:8, borderTop:"1px dashed var(--b0)"}}>
+                        <div style={{fontSize:8, letterSpacing:"0.18em", textTransform:"uppercase", color:"var(--tx3)", marginBottom:6, fontFamily:"'Rajdhani',sans-serif", fontWeight:700}}>Cleaning Audit Log</div>
+                        <div style={{display:"grid", gridTemplateColumns:"1fr auto", rowGap:3, fontSize:10, fontFamily:"'JetBrains Mono',monospace"}}>
+                          {rows.map(([k, n]) => (
+                            <Fragment key={k}>
+                              <span style={{color:"var(--tx2)"}}>{labels[k] || k}</span>
+                              <span style={{color:"var(--tx1)", textAlign:"right"}}>{n.toLocaleString()}</span>
+                            </Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  <div style={{marginTop:10, fontSize:9, lineHeight:1.5, color:"var(--tx3)", fontStyle:"italic"}}>System noise and invalid rows automatically filtered to protect graph integrity.</div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Upload zone */}
           <div style={{padding:"12px 14px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
