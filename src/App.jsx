@@ -44,7 +44,7 @@ const GLOBAL_CSS = `
 `;
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MODULE: data_normalizer  v2 — 12-upgrade enterprise edition
+// MODULE: data_normalizer  v2 — 1.0 enterprise edition
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function stableEntityHash(raw){
@@ -222,11 +222,14 @@ function rowsFromCSV(raw){
   return{headers:parseCSVLine(lines[0]),rows:lines.slice(1).map(parseCSVLine)};
 }
 
-function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
+function buildTxsFromMapping(headers,rows,colMap,minAmount=0,uboMap=null){
   const{isMpesa,isAirtel,isMobileMoney,isBank,lo}=sniffFormat(headers);
   const seenTx=new Set();
   const txs=[];
   const reasons={bad_timestamp:0,missing_party:0,zero_amount:0,below_min:0,duplicate:0,bad_details:0};
+  
+  // UBO Merger: canonicalize entity name → super-node ID
+  const ubo=name=>{if(!uboMap||!name)return name;const k=String(name).trim().toUpperCase();return uboMap.get(k)||name;};
 
   if(isMobileMoney){
     const detI=lo.findIndex(h=>h.includes("details")||h.includes("description")||h.includes("narration"));
@@ -249,7 +252,8 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       const cp=extractCounterparty(details);
       if(!cp){reasons.bad_details++;return;}
       const channelName=(chI!==-1&&v[chI])?v[chI].toUpperCase():provider;
-      const push=(amt,s,r)=>{
+      const push=(amt,rawS,rawR)=>{
+        const s=ubo(rawS),r=ubo(rawR);
         if(amt<=0){reasons.zero_amount++;return;}
         if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
         const dk=`${ts}|${amt}|${s}|${r}|${ri}`;
@@ -261,7 +265,7 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
       push(pi,cp,"MY_ACCOUNT");
       push(wd,"MY_ACCOUNT",cp);
     });
-    if(!txs.length)throw new Error(`Mobile money file parsed but 0 transactions found above KES ${minAmount.toLocaleString()}. Check the Min KES filter or verify the file has transaction rows.`);
+    if(!txs.length)throw new Error(`Mobile money file parsed but 0 transactions found above KES ${minAmount.toLocaleString()}. Check the Min KES filter.`);
     return{txs,reasons};
   }
 
@@ -293,7 +297,8 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
         const entId="BANK_"+stableEntityHash(rawDesc);
         const crAmt=crI!==-1?normAmount(v[crI]):0;
         const drAmt=drI!==-1?normAmount(v[drI]):0;
-        const push=(amt,s,r)=>{
+        const push=(amt,rawS,rawR)=>{
+          const s=ubo(rawS),r=ubo(rawR);
           if(amt<=0){reasons.zero_amount++;return;}
           if(amt<Math.max(1,minAmount)){reasons.below_min++;return;}
           const refVal=refI!==-1?(v[refI]||""):"";
@@ -321,14 +326,13 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
   if(colMap.sender===undefined||colMap.receiver===undefined){
     throw new Error(
       `Could not identify required columns. Detected headers: [${headers.slice(0,8).join(", ")}${headers.length>8?"…":""}]. ` +
-      `RingTrace needs at minimum: a Sender column, a Receiver column, and an Amount or Credit/Debit column. ` +
-      `For Kenyan bank statements ensure the file is the full transaction list (not a summary page).`
+      `RingTrace needs at minimum: a Sender column, a Receiver column, and an Amount or Credit/Debit column.`
     );
   }
   rows.forEach((v,ri)=>{
     const ts=colMap.timestamp!==undefined?normDate(v[colMap.timestamp]):null;
-    const sender=(v[colMap.sender]||"").trim();
-    const receiver=(v[colMap.receiver]||"").trim();
+    const sender=ubo((v[colMap.sender]||"").trim());
+    const receiver=ubo((v[colMap.receiver]||"").trim());
     if(!sender||!receiver||sender===receiver){reasons.missing_party++;return;}
     let amt = 0;
       if (colMap.amount !== undefined) {
@@ -350,15 +354,14 @@ function buildTxsFromMapping(headers,rows,colMap,minAmount=0){
   return{txs:txs.filter(tx=>tx.amount>0),reasons};
 }
 
-function normalizeCSV(raw,minAmount=0){
+function normalizeCSV(raw,minAmount=0,uboMap=null){
   const{headers,rows}=rowsFromCSV(raw);
   const{confident,colMap}=detectColsWithConfidence(headers);
   if(!confident)throw new Error("__WIZARD__");
-  const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmount);
+  const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmount,uboMap);
   if(!txs.length)throw new Error(
     `No valid transactions found above KES ${minAmount.toLocaleString()}. ` +
-    `If using the Min KES filter, try lowering it. ` +
-    `If this is a bank statement, ensure you exported the transaction list (not a summary page).`
+    `If using the Min KES filter, try lowering it.`
   );
   const totalDetected=rows.length;
   const processed=txs.length;
@@ -367,107 +370,14 @@ function normalizeCSV(raw,minAmount=0){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MODULE: file_validator
+// MODULE: Helper / Utility Fns
 // ═══════════════════════════════════════════════════════════════════════════════
-function validateFile(file,raw){
-  const errors=[],warnings=[];
-  if(!file)return{valid:false,errors:["No file provided."],warnings:[]};
-  if(file.size===0)errors.push("File is empty (0 bytes).");
-  if(file.size>15*1024*1024)errors.push(`File too large (${(file.size/1e6).toFixed(1)} MB). Max 15 MB.`);
-  const ext=(file.name.split(".").pop()||"").toLowerCase();
-  if(!["csv","txt"].includes(ext))warnings.push(`Unexpected extension (.${ext}) — expected .csv.`);
-  if(!raw?.trim()){errors.push("File content is empty.");return{valid:false,errors,warnings};}
-  const lines=raw.trim().split(/\r?\n/).filter(l=>l.trim());
-  if(lines.length<2)errors.push("File needs at least a header row and one data row.");
-  if(lines.length>50000)warnings.push(`${lines.length.toLocaleString()} rows — graph may be slow. Use the Min KES filter.`);
-  if(lines.slice(1,6).every(l=>l.includes(";")&&!l.includes(",")))warnings.push("Semicolons detected as delimiter. Re-save as CSV UTF-8 (comma-separated).");
-  if(raw.includes("â€")||raw.includes("\ufffd"))warnings.push("Garbled characters — re-save as UTF-8.");
-  return{valid:errors.length===0,errors,warnings};
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// MODULE: graph_engine
-// ═══════════════════════════════════════════════════════════════════════════════
-function buildGraph(txs){
-  const nm=new Map();
-  const ensure=id=>{if(!nm.has(id))nm.set(id,{id,inDeg:0,outDeg:0,totalVolIn:0,totalVolOut:0,firstSeen:Infinity,lastSeen:-Infinity});return nm.get(id);};
-  const edges=txs.map((tx,idx)=>{
-    const s=ensure(tx.sender),t=ensure(tx.receiver);
-    s.outDeg++;t.inDeg++;s.totalVolOut+=tx.amount||0;t.totalVolIn+=tx.amount||0;
-    const ts=tx.timestamp?new Date(tx.timestamp).getTime():null;
-    if(ts&&!isNaN(ts)){s.firstSeen=Math.min(s.firstSeen,ts);s.lastSeen=Math.max(s.lastSeen,ts);t.firstSeen=Math.min(t.firstSeen,ts);t.lastSeen=Math.max(t.lastSeen,ts);}
-    return{source:tx.sender,target:tx.receiver,amount:tx.amount||0,timestamp:tx.timestamp||null,channel:tx.channel||"MPESA",idx};
-  });
-  const nodes=Array.from(nm.values()).map(n=>({...n,deg:n.inDeg+n.outDeg,firstSeen:n.firstSeen===Infinity?null:n.firstSeen,lastSeen:n.lastSeen===-Infinity?null:n.lastSeen}));
-  return{nodes,edges};
-}
-
-function detectPatterns(txs,nodes,edges,trustedEntities=new Set()){
-  const avg=nodes.reduce((s,n)=>s+n.deg,0)/(nodes.length||1);
-  const allHubs=new Set(nodes.filter(n=>n.deg>=Math.max(4,avg*2)||n.inDeg>=4).map(n=>n.id));
-  const hubs        =new Set([...allHubs].filter(id=>!trustedEntities.has(id)));
-  const verifiedHubs=new Set([...allHubs].filter(id=> trustedEntities.has(id)));
-
-  const stampSample=txs.filter(tx=>tx.timestamp).slice(0,50);
-  const hasPreciseTime=stampSample.length===0||stampSample.some(tx=>{
-    const d=new Date(tx.timestamp);
-    return d.getHours()!==0||d.getMinutes()!==0||d.getSeconds()!==0;
-  });
-
-  const pm=new Map();
-  const velocityNodes=new Set(),velocityPairs=[];
-
-  if(hasPreciseTime){
-    txs.forEach(tx=>{
-      if(!tx.timestamp)return;const t=new Date(tx.timestamp).getTime();if(isNaN(t))return;
-      const k=`${tx.sender}→${tx.receiver}`;if(!pm.has(k))pm.set(k,[]);pm.get(k).push({t,amount:tx.amount||0});
-    });
-    pm.forEach((ents,pair)=>{
-      ents.sort((a,b)=>a.t-b.t);let best={count:0,si:0,ei:0},j=0;
-      for(let i=0;i<ents.length;i++){while(j<ents.length&&ents[j].t-ents[i].t<=5*60*1000)j++;if(j-i>best.count)best={count:j-i,si:i,ei:j-1};}
-      if(best.count>=3){
-        const[from,to]=pair.split("→");velocityNodes.add(from);velocityNodes.add(to);
-        const amounts=ents.slice(best.si,best.ei+1).map(e=>e.amount);
-        const maxA=Math.max(...amounts),minA=Math.min(...amounts);
-        velocityPairs.push({pair,from,to,count:best.count,amounts,timeSpanMs:ents[best.ei].t-ents[best.si].t,isUniform:maxA>0&&(maxA-minA)/maxA<0.05});
-      }
-    });
-  }
-
-  const adj=new Map(nodes.map(n=>[n.id,[]]));
-  edges.forEach(e=>adj.get(e.source)?.push(e.target));
-  const visited=new Set(),recStack=new Set(),cycles=new Set();
-  nodes.forEach(start=>{
-    if(visited.has(start.id))return;
-    const path=[start.id],ps=new Set([start.id]),stk=[[start.id,[...(adj.get(start.id)||[])],path,ps]];
-    visited.add(start.id);recStack.add(start.id);
-    while(stk.length){
-      const fr=stk[stk.length-1];const[nId,nbs]=fr;
-      if(!nbs.length){recStack.delete(nId);fr[2].pop();fr[3].delete(nId);stk.pop();continue;}
-      const nb=nbs.shift();
-      if(!visited.has(nb)){visited.add(nb);recStack.add(nb);fr[2].push(nb);fr[3].add(nb);stk.push([nb,[...(adj.get(nb)||[])],fr[2],fr[3]]);}
-      else if(recStack.has(nb)){const ci=fr[2].indexOf(nb);if(ci!==-1)fr[2].slice(ci).forEach(n=>cycles.add(n));}
-    }
-  });
-
-  const COLLUSION_VOL_THRESHOLD=100_000;
-  const highConfidenceSmurf=new Set(velocityPairs.filter(p=>p.isUniform||p.amounts.reduce((a,b)=>a+b,0)>=COLLUSION_VOL_THRESHOLD).flatMap(p=>[p.from,p.to]));
-  const collusionNodes=new Set();
-  hubs.forEach(hubId=>{
-    edges.forEach(e=>{
-      if((e.target===hubId||e.source===hubId)&&(highConfidenceSmurf.has(e.source)||highConfidenceSmurf.has(e.target))){
-        collusionNodes.add(hubId);
-        if(highConfidenceSmurf.has(e.source))collusionNodes.add(e.source);
-        if(highConfidenceSmurf.has(e.target))collusionNodes.add(e.target);
-      }
-    });
-  });
-
-  return{hubs,verifiedHubs,velocityNodes,velocityPairs,cycles,collusionNodes,hasPreciseTime};
+function allFlaggedSet(pats){
+  return new Set([...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[]),...(pats.passthroughNodes||[]),...(pats.scatterNodes||[])]);
 }
 
 function computeSniperSet(nodes,edges,pats){
-  const flagged=new Set([...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])]);
+  const flagged=allFlaggedSet(pats);
   const sniperIds=new Set(flagged);
   edges.forEach(e=>{
     const s=typeof e.source==="object"?e.source.id:e.source;
@@ -483,6 +393,22 @@ function computeSniperSet(nodes,edges,pats){
   return{sniperNodes,sniperEdges,sniperIds,hiddenCount:nodes.length-sniperNodes.length};
 }
 
+function validateFile(file,raw){
+  const errors=[],warnings=[];
+  if(!file)return{valid:false,errors:["No file provided."],warnings:[]};
+  if(file.size===0)errors.push("File is empty (0 bytes).");
+  if(file.size>15*1024*1024)errors.push(`File too large (${(file.size/1e6).toFixed(1)} MB). Max 15 MB.`);
+  const ext=(file.name.split(".").pop()||"").toLowerCase();
+  if(!["csv","txt"].includes(ext))warnings.push(`Unexpected extension (.${ext}) — expected .csv.`);
+  if(!raw?.trim()){errors.push("File content is empty.");return{valid:false,errors,warnings};}
+  const lines=raw.trim().split(/\r?\n/).filter(l=>l.trim());
+  if(lines.length<2)errors.push("File needs at least a header row and one data row.");
+  if(lines.length>100000)warnings.push(`${lines.length.toLocaleString()} rows — analyzing massive datasets may take time.`);
+  if(lines.slice(1,6).every(l=>l.includes(";")&&!l.includes(",")))warnings.push("Semicolons detected as delimiter. Re-save as CSV UTF-8 (comma-separated).");
+  if(raw.includes("â€")||raw.includes("\ufffd"))warnings.push("Garbled characters — re-save as UTF-8.");
+  return{valid:errors.length===0,errors,warnings};
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE: insight_templates
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -490,10 +416,12 @@ const SEV={CRITICAL:{label:"CRITICAL",color:"#ef4444",order:0},HIGH:{label:"HIGH
 function buildInsights(pats,nodes,edges,txs){
   const ins=[];
   if(pats.cycles.size>0){const sample=[...pats.cycles].slice(0,4).join(", ");const ce=edges.filter(e=>pats.cycles.has(e.source)&&pats.cycles.has(e.target));ins.push({code:"RT-001",severity:SEV.CRITICAL,title:"Circular Flow Ring Detected",detail:`${pats.cycles.size} account(s) form a closed money loop across ${ce.length} transaction(s). Multi-hop layering to obscure source of funds. Implicated: ${sample}${pats.cycles.size>4?"…":""}.`,recommendation:"File STR with CBK FRC immediately.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold",actions:["File STR with CBK FRC","PEP/sanctions list cross-check","Request 12-month transaction history","Beneficial ownership investigation"]});}
-  if(pats.collusionNodes.size>0){const sample=[...pats.collusionNodes].slice(0,4).join(", ");ins.push({code:"RT-004",severity:SEV.COLLUSION,title:"Agent Collusion Risk — SACCO Pattern",detail:`${pats.collusionNodes.size} account(s) show rogue loan officer / M-Pesa agent collusion: a hub fed by high-confidence smurfs (uniform amounts OR >KES 100K burst volume). Accounts: ${sample}${pats.collusionNodes.size>4?"…":""}.`,recommendation:"Cross-reference hub accounts against SACCO staff and registered M-Pesa agents.",regulatory:"SACCO Societies Act 2008 S.71; POCAMLA 2009 S.44; CBK FRC STR",actions:["Cross-reference against SACCO staff register","Check M-Pesa agent registration","Reconcile with loan default records","File STR — agent collusion grounds"]});}
+  if(pats.scatterNodes&&pats.scatterNodes.size>0){const sample=[...pats.scatterNodes].slice(0,3).join(", ");const top=nodes.filter(n=>pats.scatterNodes.has(n.id)).sort((a,b)=>(b.maxSingleInflow||0)-(a.maxSingleInflow||0))[0];const td=top?` Top scatter (${top.id}): KES ${((top.maxSingleInflow||0)/1000).toFixed(0)}K lump → ${top.outDistinct} endpoints.`:"";ins.push({code:"RT-006",severity:SEV.CRITICAL,title:"ATO Scatter Detected — Lump-Sum Dispersion",detail:`${pats.scatterNodes.size} account(s) received a lump-sum inflow ≥ KES 500K and immediately scattered ≥ 90% of it across 20+ distinct endpoints.${td} Signature of Account Takeover (ATO) or digital loan heist. Accounts: ${sample}${pats.scatterNodes.size>3?"…":""}.`,recommendation:"Freeze affected accounts immediately and file STR with CBK FRC.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold; Cybercrime Act 2018",actions:["Freeze source account immediately","Notify CBK FRC and DCI Cybercrime Unit","Alert recipient PSPs to halt downstream withdrawals","File STR — ATO grounds","Preserve transaction logs for forensic chain of custody"]});}
+  if(pats.collusionNodes&&pats.collusionNodes.size>0){const sample=[...pats.collusionNodes].slice(0,4).join(", ");ins.push({code:"RT-004",severity:SEV.COLLUSION,title:"Agent Collusion Risk — SACCO Pattern",detail:`${pats.collusionNodes.size} account(s) show rogue loan officer / M-Pesa agent collusion: a hub fed by high-confidence smurfs (uniform amounts OR >KES 100K burst volume). Accounts: ${sample}${pats.collusionNodes.size>4?"…":""}.`,recommendation:"Cross-reference hub accounts against SACCO staff and registered M-Pesa agents.",regulatory:"SACCO Societies Act 2008 S.71; POCAMLA 2009 S.44; CBK FRC STR",actions:["Cross-reference against SACCO staff register","Check M-Pesa agent registration","Reconcile with loan default records","File STR — agent collusion grounds"]});}
   if(pats.hubs.size>0){const top=[...nodes].filter(n=>pats.hubs.has(n.id)).sort((a,b)=>b.totalVolIn-a.totalVolIn)[0];const vd=top&&top.totalVolIn>0?` Top hub (${top.id}) aggregated KES ${(top.totalVolIn/1000).toFixed(0)}K from ${top.inDeg} source(s).`:"";const sample=[...pats.hubs].slice(0,3).join(", ");ins.push({code:"RT-002",severity:SEV.HIGH,title:"Aggregator Hub / Mule Account",detail:`${pats.hubs.size} unverified account(s) collect from many unrelated sources then push into single large outflows.${vd} Hub(s): ${sample}.`,recommendation:"Verify source of funds and CBK PSP licensing.",regulatory:"POCAMLA 2009 S.45; CBK/PG/15 (CDD); PSP licensing",actions:["Source-of-funds documentation","Verify CBK PSP licensing","Aggregate volume — assess CTR obligation"]});}
-  if(pats.verifiedHubs&&pats.verifiedHubs.size>0){const sample=[...pats.verifiedHubs].slice(0,3).join(", ");ins.push({code:"VE-001",severity:SEV.VERIFIED,title:"Verified Corporate Entities Identified",detail:`${pats.verifiedHubs.size} high-volume hub account(s) were matched against your Trusted Entity Registry and exempted from RT-002 scoring. These entities appear to be legitimate institutions. Entity IDs: ${sample}${pats.verifiedHubs.size>3?"…":""}.`,recommendation:"Confirm the Paybill/Till numbers in the registry match official CBK or Safaricom registration records.",regulatory:"CBK PSP Licensing; POCAMLA 2009 S.3 (Know Your Customer)",actions:["Confirm registry entries against official CBK records","Retain registry log as audit documentation"]});}
+  if(pats.passthroughNodes&&pats.passthroughNodes.size>0){const sample=[...pats.passthroughNodes].slice(0,4).join(", ");const top=nodes.filter(n=>pats.passthroughNodes.has(n.id)).sort((a,b)=>Math.min(b.totalIn||0,b.totalOut||0)-Math.min(a.totalIn||0,a.totalOut||0))[0];const td=top?` Top conduit (${top.id}): KES ${((top.totalIn||0)/1000).toFixed(0)}K in → KES ${((top.totalOut||0)/1000).toFixed(0)}K out within 24h.`:"";ins.push({code:"RT-005",severity:SEV.HIGH,title:"Rapid Pass-Through — Stepping-Stone Account",detail:`${pats.passthroughNodes.size} account(s) act as pure conduits: in/out flow ratio > 95% within a 24-hour window.${td} Pattern is consistent with layering hops used to distance funds from source. Accounts: ${sample}${pats.passthroughNodes.size>4?"…":""}.`,recommendation:"Trace the downstream destination — the final non-conduit endpoint is the layered beneficiary.",regulatory:"POCAMLA 2009 S.44 (Layering); CBK FRC STR",actions:["Trace funds to terminal beneficiary","Source-of-funds documentation on conduit holder","File STR — layering grounds","Cross-reference conduit ownership against KYC records"]});}
   if(pats.velocityPairs.length>0){const top=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];const uni=pats.velocityPairs.filter(p=>p.isUniform).length;const tot=pats.velocityPairs.reduce((s,p)=>s+p.amounts.reduce((a,b)=>a+b,0),0);ins.push({code:"RT-003",severity:SEV.HIGH,title:"Velocity Structuring Detected",detail:`${pats.velocityPairs.length} pair(s) burst ${top.count}+ transfers in ${Math.round(top.timeSpanMs/60000)} min. ${uni>0?`${uni} pair(s) used near-identical amounts. `:""}Combined: KES ${(tot/1000).toFixed(0)}K.`,recommendation:"Aggregate burst totals. Any pair ≥ KES 1,000,000 triggers mandatory CTR filing.",regulatory:"POCAMLA 2009 S.44 (Structuring); CBK FRC CTR — KES 1,000,000 threshold",actions:["Aggregate burst totals for CTR","Check sender for multiple registrations","Review 90-day history","File STR if structuring intent evident"]});}
+  if(pats.verifiedHubs&&pats.verifiedHubs.size>0){const sample=[...pats.verifiedHubs].slice(0,3).join(", ");ins.push({code:"VE-001",severity:SEV.VERIFIED,title:"Verified Corporate Entities Identified",detail:`${pats.verifiedHubs.size} high-volume hub account(s) were matched against your Trusted Entity Registry and exempted from RT-002 scoring. These entities appear to be legitimate institutions. Entity IDs: ${sample}${pats.verifiedHubs.size>3?"…":""}.`,recommendation:"Confirm the Paybill/Till numbers in the registry match official CBK or Safaricom registration records.",regulatory:"CBK PSP Licensing; POCAMLA 2009 S.3 (Know Your Customer)",actions:["Confirm registry entries against official CBK records","Retain registry log as audit documentation"]});}
   if(!ins.length){ins.push({code:"RT-000",severity:SEV.CLEAN,title:"No Structural Anomalies Detected",detail:`No circular flows, unverified hubs, collusion patterns, or velocity bursts found across ${txs.length} transaction(s) and ${nodes.length} account(s). Network topology appears structurally normal.`,recommendation:"Manually review any single transaction ≥ KES 1,000,000 (CTR threshold).",regulatory:"CBK FRC CTR — KES 1,000,000 threshold",actions:["Review transactions ≥ KES 1,000,000","Confirm sanctions screening complete"]});}
   if(pats.hasPreciseTime===false&&!ins.some(i=>i.code==="RT-003")){
     ins.push({code:"RT-003-SKIP",severity:{label:"INFO",color:"#5b84b1",order:4},title:"Velocity Check Paused — Date-Only Data",detail:`This dataset contains date-level timestamps only (no hour/minute precision). The RT-003 Velocity Structuring detector has been automatically paused to prevent false positives from all transactions appearing at midnight. If your source system supports time-level exports, re-export with HH:MM:SS for full RT-003 coverage.`,recommendation:"Export transaction data with timestamp precision (HH:MM:SS) to enable velocity analysis.",regulatory:"POCAMLA 2009 S.44 (Structuring) — RT-003 applicable when time data is available",actions:["Re-export CSV with timestamp precision","Re-upload to enable RT-003 velocity detection"]});
@@ -508,7 +436,7 @@ const RTCASE_VERSION="RT1";
 async function deriveKey(password,salt){const km=await crypto.subtle.importKey("raw",new TextEncoder().encode(password),{name:"PBKDF2"},false,["deriveKey"]);return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:200000,hash:"SHA-256"},km,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);}
 async function encryptCase(payload,password){const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));const key=await deriveKey(password,salt);const data=new TextEncoder().encode(JSON.stringify(payload));const cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,data);const toB64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf)));return JSON.stringify({v:RTCASE_VERSION,salt:toB64(salt),iv:toB64(iv),ct:toB64(cipher)});}
 async function decryptCase(envelopeStr,password){let env;try{env=JSON.parse(envelopeStr);}catch{throw new Error("Not a valid .rtcase file.");}if(env.v!==RTCASE_VERSION)throw new Error("Incompatible .rtcase version.");const fromB64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));const salt=fromB64(env.salt),iv=fromB64(env.iv),ct=fromB64(env.ct);let key;try{key=await deriveKey(password,salt);}catch{throw new Error("Key derivation failed.");}let plain;try{plain=await crypto.subtle.decrypt({name:"AES-GCM",iv},key,ct);}catch{throw new Error("Decryption failed — wrong password or corrupted file.");}return JSON.parse(new TextDecoder().decode(plain));}
-async function generateHashId(txs,pats){const allFlagged=[...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])];const vol=txs.reduce((s,t)=>s+(t.amount||0),0);const stamps=txs.map(t=>t.timestamp).filter(Boolean).sort();const fp=`${txs.length}|${vol}|${stamps[0]||""}|${[...new Set(allFlagged)].sort().join(",")}`;try{const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(fp));const hex=Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").toUpperCase().slice(0,16);return`${hex.slice(0,6)}-${hex.slice(6,12)}-${hex.slice(12,16)}`;}catch{return Math.random().toString(16).slice(2,14).toUpperCase().replace(/(.{6})/g,"$1-").slice(0,13);}}
+async function generateHashId(txs,pats){const allFlagged=[...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[]),...(pats.passthroughNodes||[]),...(pats.scatterNodes||[])];const vol=txs.reduce((s,t)=>s+(t.amount||0),0);const stamps=txs.map(t=>t.timestamp).filter(Boolean).sort();const fp=`${txs.length}|${vol}|${stamps[0]||""}|${[...new Set(allFlagged)].sort().join(",")}`;try{const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(fp));const hex=Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").toUpperCase().slice(0,16);return`${hex.slice(0,6)}-${hex.slice(6,12)}-${hex.slice(12,16)}`;}catch{return Math.random().toString(16).slice(2,14).toUpperCase().replace(/(.{6})/g,"$1-").slice(0,13);}}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // VISUAL HELPERS 
@@ -534,16 +462,21 @@ const SAMPLE_CSV=`timestamp,sender,receiver,amount,channel
 2024-01-15 13:00:00,ACC-1111,ACC-2222,3000,MPESA
 2024-01-15 14:00:00,ACC-5555,ACC-6666,2000,AIRTEL`;
 
-const nR=(n,p)=>p.verifiedHubs?.has(n.id)?20:p.collusionNodes?.has(n.id)?22:p.hubs.has(n.id)?19:p.cycles.has(n.id)?16:Math.max(8,Math.min(13,6+n.deg*2));
-const nF=(n,p)=>p.verifiedHubs?.has(n.id)?"#064e3b":p.collusionNodes?.has(n.id)?"#2e1065":p.hubs.has(n.id)?"#78350f":p.cycles.has(n.id)?"#7f1d1d":p.velocityNodes.has(n.id)?"#0c4a6e":"#0f1f3d";
-const nS=(n,p)=>p.verifiedHubs?.has(n.id)?"#10b981":p.collusionNodes?.has(n.id)?"#a855f7":p.hubs.has(n.id)?"#f59e0b":p.cycles.has(n.id)?"#ef4444":p.velocityNodes.has(n.id)?"#06b6d4":"#1d4ed8";
-const nGlow=(n,p)=>p.verifiedHubs?.has(n.id)||p.collusionNodes?.has(n.id)||p.cycles.has(n.id)||p.hubs.has(n.id);
+// Node Colors mapping
+const nR=(n,p)=>p.scatterNodes?.has(n.id)?24:p.verifiedHubs?.has(n.id)?20:p.collusionNodes?.has(n.id)?22:p.hubs.has(n.id)?19:p.cycles.has(n.id)?16:p.passthroughNodes?.has(n.id)?15:Math.max(8,Math.min(13,6+n.deg*2));
+const nF=(n,p)=>p.scatterNodes?.has(n.id)?"#7f1d1d":p.verifiedHubs?.has(n.id)?"#064e3b":p.collusionNodes?.has(n.id)?"#2e1065":p.hubs.has(n.id)?"#78350f":p.cycles.has(n.id)?"#7f1d1d":p.passthroughNodes?.has(n.id)?"#78350f":p.velocityNodes.has(n.id)?"#0c4a6e":"#0f1f3d";
+const nS=(n,p)=>p.scatterNodes?.has(n.id)?"#ff4444":p.verifiedHubs?.has(n.id)?"#10b981":p.collusionNodes?.has(n.id)?"#a855f7":p.hubs.has(n.id)?"#f59e0b":p.cycles.has(n.id)?"#ef4444":p.passthroughNodes?.has(n.id)?"#fbbf24":p.velocityNodes.has(n.id)?"#06b6d4":"#1d4ed8";
+const nGlow=(n,p)=>p.scatterNodes?.has(n.id)||p.verifiedHubs?.has(n.id)||p.collusionNodes?.has(n.id)||p.cycles.has(n.id)||p.hubs.has(n.id)||p.passthroughNodes?.has(n.id);
 
 function riskScore(p){
   let s=0;
-  if(p?.cycles?.size>0||p?.collusionNodes?.size>0){s=80+Math.min(20,(p.cycles?.size||0)+(p.collusionNodes?.size||0));}
-  else if(p?.hubs?.size>=2||p?.velocityPairs?.length>=2){s=65+Math.min(14,(p.hubs?.size||0)+(p.velocityPairs?.length||0));}
-  else if(p?.hubs?.size>0||p?.velocityPairs?.length>0){s=45;}
+  if(p?.scatterNodes?.size>0 || p?.cycles?.size>0 || p?.collusionNodes?.size>0){
+     s=80+Math.min(20,(p.scatterNodes?.size||0)+(p.cycles?.size||0)+(p.collusionNodes?.size||0));
+  }
+  else if(p?.passthroughNodes?.size>0 || p?.hubs?.size>=2 || p?.velocityPairs?.length>=2){
+     s=65+Math.min(14,(p.passthroughNodes?.size||0)+(p.hubs?.size||0)+(p.velocityPairs?.length||0));
+  }
+  else if(p?.hubs?.size>0 || p?.velocityPairs?.length>0){s=45;}
   return Math.min(s,100);
 }
 function riskColor(s){return s>=70?"#ef4444":s>=50?"#a855f7":s>=30?"#f59e0b":"#10b981";}
@@ -659,16 +592,20 @@ function EmptyState({onLoad}){
 // ═══════════════════════════════════════════════════════════════════════════════
 function SummaryStats({txCount,nodeCount,volume,pats}){
   const score=riskScore(pats),rc=riskColor(score),rl=riskLabel(score);
-  const allFlagged=new Set([...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])]);
+  const allFlagged=allFlaggedSet(pats);
   const flagged=allFlagged.size;
   const r=50,circ=2*Math.PI*r,dash=circ*(score/100);
   const[showTip,setShowTip]=useState(false);
   const breakdown=[];
-  if(pats?.cycles?.size>0)        breakdown.push({label:`Circular ring — ${pats.cycles.size} account${pats.cycles.size>1?"s":""}`,pts:40,color:"#ef4444"});
+  
+  if(pats?.scatterNodes?.size>0)   breakdown.push({label:`ATO Scatter — ${pats.scatterNodes.size} account${pats.scatterNodes.size>1?"s":""}`,pts:45,color:"#ef4444"});
+  if(pats?.cycles?.size>0)         breakdown.push({label:`Circular ring — ${pats.cycles.size} account${pats.cycles.size>1?"s":""}`,pts:40,color:"#ef4444"});
   if(pats?.collusionNodes?.size>0) breakdown.push({label:`Agent collusion — ${pats.collusionNodes.size} account${pats.collusionNodes.size>1?"s":""}`,pts:35,color:"#a855f7"});
+  if(pats?.passthroughNodes?.size>0) breakdown.push({label:`Pass-through pipe — ${pats.passthroughNodes.size} account${pats.passthroughNodes.size>1?"s":""}`,pts:30,color:"#f59e0b"});
   if(pats?.hubs?.size>0)           breakdown.push({label:`Unverified hub — ${pats.hubs.size} account${pats.hubs.size>1?"s":""}`,pts:25,color:"#f59e0b"});
   if(pats?.velocityPairs?.length>0)breakdown.push({label:`Velocity structuring — ${pats.velocityPairs.length} pair${pats.velocityPairs.length>1?"s":""}`,pts:20,color:"#06b6d4"});
   if(pats?.verifiedHubs?.size>0)   breakdown.push({label:`${pats.verifiedHubs.size} verified hub${pats.verifiedHubs.size>1?"s":""} neutralised`,pts:0,color:"#10b981"});
+  
   const rawTotal=breakdown.filter(b=>b.pts>0).reduce((s,b)=>s+b.pts,0);
   return(
     <div style={{padding:"14px 16px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
@@ -912,13 +849,89 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase}){
   const[open,setOpen]=useState(false);const[caseModal,setCaseModal]=useState(null);const[caseError,setCaseError]=useState("");
   const captureSVG=()=>{const el=svgRef.current;if(!el)return null;const W=el.clientWidth||800,H=el.clientHeight||500;const clone=el.cloneNode(true);clone.setAttribute("width",W);clone.setAttribute("height",H);clone.setAttribute("xmlns","http://www.w3.org/2000/svg");const bg=document.createElementNS("http://www.w3.org/2000/svg","rect");bg.setAttribute("width",W);bg.setAttribute("height",H);bg.setAttribute("fill","#020813");clone.insertBefore(bg,clone.firstChild);return"data:image/svg+xml;base64,"+btoa(unescape(encodeURIComponent(new XMLSerializer().serializeToString(clone))));};
   const exportPNG=()=>{const d=captureSVG();if(!d)return;const el=svgRef.current,W=el.clientWidth||800,H=el.clientHeight||500;const canvas=document.createElement("canvas");canvas.width=W*2;canvas.height=H*2;const ctx=canvas.getContext("2d");ctx.fillStyle="#020813";ctx.fillRect(0,0,W*2,H*2);const img=new Image();img.onload=()=>{ctx.scale(2,2);ctx.drawImage(img,0,0);const a=document.createElement("a");a.download=`ringtrace_graph_${Date.now()}.png`;a.href=canvas.toDataURL("image/png");a.click();};img.src=d;setOpen(false);};
-  const exportCSV=()=>{if(!gd||!pats)return;const fl=gd.txs.filter(tx=>[...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])].some(id=>tx.sender===id||tx.receiver===id));const rows=["timestamp,sender,receiver,amount,channel,flag_codes",...fl.map(tx=>{const f=[];if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001-CYCLE");if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004-COLLUSION");if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002-HUB");if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003-VELOCITY");return`"${tx.timestamp||""}","${tx.sender}","${tx.receiver}",${tx.amount},"${tx.channel}","${f.join("|")}"`;})];const a=document.createElement("a");a.download=`ringtrace_flagged_${Date.now()}.csv`;a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));a.click();setOpen(false);};
+  
+  const exportCSV=()=>{
+    if(!gd||!pats)return;
+    const allFlagged = allFlaggedSet(pats);
+    const fl=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
+    const rows=["timestamp,sender,receiver,amount,channel,flag_codes",...fl.map(tx=>{
+      const f=[];
+      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001-CYCLE");
+      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006-SCATTER");
+      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004-COLLUSION");
+      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002-HUB");
+      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005-PIPE");
+      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003-VELOCITY");
+      return`"${tx.timestamp||""}","${tx.sender}","${tx.receiver}",${tx.amount},"${tx.channel}","${f.join("|")}"`;
+    })];
+    const a=document.createElement("a");a.download=`ringtrace_flagged_${Date.now()}.csv`;a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));a.click();setOpen(false);
+  };
+  
   const startCaseExport=()=>{setCaseModal({mode:"export"});setCaseError("");setOpen(false);};
-  const handleCaseExport=async pw=>{try{const payload={rt:"1.0",exported:new Date().toISOString(),txs:gd.txs,pats_meta:{cycles:[...pats.cycles],hubs:[...pats.hubs],velocityNodes:[...pats.velocityNodes],velocityPairs:pats.velocityPairs,collusionNodes:[...(pats.collusionNodes||[])]}};const envelope=await encryptCase(payload,pw);const a=document.createElement("a");a.download=`ringtrace_case_${Date.now()}.rtcase`;a.href=URL.createObjectURL(new Blob([envelope],{type:"application/octet-stream"}));a.click();setCaseModal(null);setCaseError("");}catch(e){setCaseError("Encryption failed: "+e.message);}};
+  const handleCaseExport=async pw=>{try{const payload={rt:"1.0",exported:new Date().toISOString(),txs:gd.txs,pats_meta:{cycles:[...pats.cycles],hubs:[...pats.hubs],velocityNodes:[...pats.velocityNodes],velocityPairs:pats.velocityPairs,collusionNodes:[...(pats.collusionNodes||[])],passthroughNodes:[...(pats.passthroughNodes||[])],scatterNodes:[...(pats.scatterNodes||[])]}};const envelope=await encryptCase(payload,pw);const a=document.createElement("a");a.download=`ringtrace_case_${Date.now()}.rtcase`;a.href=URL.createObjectURL(new Blob([envelope],{type:"application/octet-stream"}));a.click();setCaseModal(null);setCaseError("");}catch(e){setCaseError("Encryption failed: "+e.message);}};
+  
   const startCaseImport=()=>{const inp=document.createElement("input");inp.type="file";inp.accept=".rtcase";inp.onchange=async e=>{const f=e.target.files[0];if(!f)return;const text=await f.text();setCaseModal({mode:"import",importEnvelope:text});setCaseError("");};inp.click();setOpen(false);};
-  const handleCaseImport=async pw=>{try{const payload=await decryptCase(caseModal.importEnvelope,pw);if(!payload.txs||!payload.pats_meta)throw new Error("Invalid case payload.");const{nodes,edges}=buildGraph(payload.txs);const p=detectPatterns(payload.txs,nodes,edges);const ins=buildInsights(p,nodes,edges,payload.txs);onImportCase({nodes,edges,txs:payload.txs},p,ins);setCaseModal(null);setCaseError("");}catch(e){setCaseError(e.message);}};
-  const generateSTR=async()=>{if(!gd||!pats||!insights)return;setOpen(false);const now=new Date(),dateStr=now.toLocaleDateString("en-KE",{day:"2-digit",month:"long",year:"numeric"});const hashDisplay=await generateHashId(gd.txs,pats);const ref=`RT-STR-${now.getFullYear()}${String(now.getMonth()+1).padStart(2,"0")}${String(now.getDate()).padStart(2,"0")}-${hashDisplay}`;const allFlagged=new Set([...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])]);const vol=gd.txs.reduce((s,t)=>s+(t.amount||0),0);const stamps=gd.txs.map(t=>t.timestamp).filter(Boolean).sort();const period=stamps.length>=2?`${new Date(stamps[0]).toLocaleDateString("en-KE")} to ${new Date(stamps[stamps.length-1]).toLocaleDateString("en-KE")}`:"Not determinable";const flaggedTxs=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));const verifiedList=pats.verifiedHubs?.size>0?`\n<h2>6. Verified Entities (Exempted from RT-002)</h2><p>The following account(s) were registered in the Trusted Entity Registry and exempted from the Aggregator Hub (RT-002) rule: <strong>${[...pats.verifiedHubs].join(", ")}</strong>. They remain monitored for all other pattern rules.</p>`:"";const html=`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><title>STR — ${ref}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Times New Roman',serif;font-size:11pt;color:#000;background:#fff;padding:25mm 20mm 20mm}.lh{text-align:center;border-bottom:3px double #000;padding-bottom:12px;margin-bottom:20px}.lh-t{font-size:22pt;font-weight:bold;letter-spacing:.15em;font-family:Arial}.lh-s{font-size:10pt;color:#444;margin-top:4px}.lh-b{display:inline-block;padding:3px 14px;border:1.5px solid #000;font-size:9pt;font-weight:bold;margin-top:6px;letter-spacing:.12em}.ref{display:flex;justify-content:space-between;font-size:9pt;color:#333;margin-bottom:16px;font-family:Arial}.addr{margin-bottom:20px;line-height:1.8}.subj{font-weight:bold;text-decoration:underline;margin-bottom:16px}h2{font-size:12pt;font-weight:bold;margin:18px 0 8px;text-transform:uppercase;border-bottom:1px solid #000;padding-bottom:3px;font-family:Arial;letter-spacing:.06em}p{line-height:1.7;margin-bottom:10px;text-align:justify}table{width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:12px;font-family:Arial}th{background:#000;color:#fff;padding:5px 8px;text-align:left;font-size:8pt;letter-spacing:.06em}td{padding:4px 8px;border:1px solid #ccc}tr:nth-child(even)td{background:#f8f8f8}.flag{display:inline-block;padding:1px 5px;border:1px solid #000;font-size:8pt;font-weight:bold;margin:1px}.decl{margin-top:20px;border:1px solid #000;padding:12px;background:#f9f9f9}.sig{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:30px}.sl{border-top:1px solid #000;padding-top:4px;margin-top:40px;font-size:9pt}.conf{text-align:center;font-size:8pt;letter-spacing:.15em;color:#666;margin-bottom:12px}.hash{font-family:monospace;font-size:8pt;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}@media print{body{padding:10mm};@page{size:A4;margin:12mm}}</style></head><body><div class="conf">STRICTLY CONFIDENTIAL — FOR AUTHORISED REGULATORY USE ONLY</div><div class="lh"><div class="lh-t">△ RINGTRACE</div><div class="lh-s">Automated Transaction Intelligence System · Kenya</div><div class="lh-b">SUSPICIOUS TRANSACTION REPORT</div></div><div class="ref"><span><strong>STR Reference:</strong> ${ref}</span><span><strong>Audit Hash:</strong> <span class="hash">${hashDisplay}</span></span><span><strong>Date:</strong> ${dateStr}</span></div><div class="addr"><strong>TO:</strong> The Director<br/>Financial Reporting Centre (FRC)<br/>P.O. Box 61395 — 00200, Nairobi, Kenya<br/><em>frc.go.ke</em><br/><br/><strong>FROM:</strong> Automated Analysis System — RingTrace v0.7<br/><strong>RE:</strong> STR — ${allFlagged.size} Implicated Account(s)</div><div class="subj">SUBJECT: SUSPICIOUS TRANSACTION REPORT — ${insights.some(i=>i.severity.label==="CRITICAL"||i.severity.label==="COLLUSION")?"CRITICAL PRIORITY":"HIGH PRIORITY"}</div><h2>1. Introduction</h2><p>This STR is submitted pursuant to POCAMLA 2009 S.44 and the Financial Reporting Centre Act 2012. Automated graph-topology analysis of ${gd.txs.length.toLocaleString()} financial transaction records covering <strong>${period}</strong> identified patterns consistent with suspicious financial activity. Analysis integrity is verified by Audit Hash <span class="hash">${hashDisplay}</span>.</p><h2>2. Findings</h2>${insights.filter(i=>i.severity.label!=="CLEAN"&&i.severity.label!=="VERIFIED").map(i=>`<p><strong>${i.code} — ${i.title}:</strong> ${i.detail} <em>Regulatory: ${i.regulatory}.</em></p>`).join("")}<h2>3. Statistics</h2><table><tr><th>Metric</th><th>Value</th></tr><tr><td>Transactions analysed</td><td>${gd.txs.length.toLocaleString()}</td></tr><tr><td>Unique accounts</td><td>${gd.nodes.length.toLocaleString()}</td></tr><tr><td>Total volume</td><td>KES ${vol.toLocaleString()}</td></tr><tr><td>Flagged transactions</td><td>${flaggedTxs.length.toLocaleString()}</td></tr><tr><td>Implicated accounts</td><td>${allFlagged.size}</td></tr><tr><td>Verified entities (exempted)</td><td>${pats.verifiedHubs?.size||0}</td></tr><tr><td>Analysis period</td><td>${period}</td></tr><tr><td>Audit Hash ID</td><td><span class="hash">${hashDisplay}</span></td></tr></table><h2>4. Flagged Transactions (first 100)</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedTxs.slice(0,100).map(tx=>{const f=[];if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push(`<span class="flag">RT-001</span>`);if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push(`<span class="flag">RT-004</span>`);if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push(`<span class="flag">RT-002</span>`);if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push(`<span class="flag">RT-003</span>`);return`<tr><td>${tx.timestamp||"—"}</td><td><strong>${tx.sender}</strong></td><td><strong>${tx.receiver}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount||0).toLocaleString()}</td><td>${tx.channel||"—"}</td><td>${f.join("")}</td></tr>`;}).join("")}${flaggedTxs.length>100?`<tr><td colspan="6" style="text-align:center;font-style:italic;color:#666">… ${flaggedTxs.length-100} more. Export full CSV for complete dataset.</td></tr>`:""}</tbody></table><h2>5. Recommended Actions</h2><table><tr><th>#</th><th>Action</th><th>Urgency</th></tr>${insights.filter(i=>i.severity.label!=="CLEAN"&&i.severity.label!=="VERIFIED").flatMap((i,ii)=>i.actions.map((a,j)=>`<tr><td>${ii+1}.${j+1}</td><td>${a}</td><td>${i.severity.label==="CRITICAL"||i.severity.label==="COLLUSION"?"IMMEDIATE":"HIGH"}</td></tr>`)).join("")}</table>${verifiedList}<div class="decl"><strong>DECLARATION:</strong> This report was generated by RingTrace automated transaction analysis software. Findings represent statistical anomalies and do not constitute legal proof. Disclosing this report to any subject account holder may constitute a tipping-off offence under POCAMLA S.47.</div><div class="sig"><div><div class="sl">Compliance Officer Signature</div><div class="sl" style="margin-top:10px">Name / Designation</div></div><div><div class="sl">Date of Submission to FRC</div><div class="sl" style="margin-top:10px">Institution Stamp</div></div></div><script>window.onload=()=>window.print();</script></body></html>`;const win=window.open("","_blank","width=960,height=750");if(win){win.document.write(html);win.document.close();}};
-  const exportPoliceReport=async()=>{if(!gd||!pats)return;setOpen(false);const score=riskScore(pats),rc=riskColor(score),rl=riskLabel(score);const hashDisplay=await generateHashId(gd.txs,pats);const now=new Date().toLocaleString("en-KE",{dateStyle:"full",timeStyle:"short"});const vol=gd.txs.reduce((s,t)=>s+(t.amount||0),0);const graphImg=captureSVG()||"";const allFlagged=new Set([...pats.cycles,...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[])]);const flaggedTxs=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));const sbg={CRITICAL:"#fff1f2",HIGH:"#fffbeb",COLLUSION:"#faf5ff",VERIFIED:"#f0fdf4",CLEAN:"#f0fdf4"};const sbd={CRITICAL:"#fca5a5",HIGH:"#fcd34d",COLLUSION:"#d8b4fe",VERIFIED:"#86efac",CLEAN:"#86efac"};const stx={CRITICAL:"#991b1b",HIGH:"#92400e",COLLUSION:"#6b21a8",VERIFIED:"#14532d",CLEAN:"#14532d"};const html=`<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>RingTrace Report</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#111;background:#fff;padding:18mm}h1{font-size:24px;font-weight:900;letter-spacing:.1em;color:#0f172a;font-family:Arial}h2{font-size:13px;font-weight:700;color:#1e293b;margin:16px 0 7px;border-bottom:1.5px solid #e2e8f0;padding-bottom:3px;text-transform:uppercase;letter-spacing:.05em}.hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px;padding-bottom:12px;border-bottom:2px solid #0f172a}.meta{font-size:10px;color:#6b7280;line-height:1.9}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:9px 11px}.stl{font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:#94a3b8;margin-bottom:2px}.stv{font-size:17px;font-weight:700;font-family:monospace;color:#0f172a}.ring{width:52px;height:52px;border-radius:50%;border:3px solid ${rc};display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:${rc};float:right;margin-left:10px}.fi{margin-bottom:10px;padding:9px 11px;border-radius:5px;border-left:4px solid}.fc{font-size:8px;letter-spacing:.12em;text-transform:uppercase;font-weight:700;margin-bottom:3px}.ft{font-size:12px;font-weight:700;margin-bottom:4px}.fd{font-size:10px;line-height:1.6;color:#374151;margin-bottom:5px}.fr{font-size:9px;color:#6b7280;font-style:italic;margin-bottom:4px}.fa{font-size:9px;color:#374151;line-height:1.7}.gi{width:100%;border:1px solid #e2e8f0;border-radius:5px;margin-bottom:14px}table{width:100%;border-collapse:collapse;font-size:9.5px}th{background:#0f172a;color:#fff;padding:5px 7px;text-align:left;font-size:8px;letter-spacing:.07em;text-transform:uppercase}td{padding:4px 7px;border:1px solid #f1f5f9}tr:nth-child(even)td{background:#f8fafc}.pill{display:inline-block;padding:1px 5px;border-radius:3px;font-size:8px;font-weight:700;margin:1px}.p1{background:#fee2e2;color:#991b1b}.p2{background:#fef3c7;color:#92400e}.p3{background:#dbeafe;color:#1e40af}.p4{background:#f3e8ff;color:#6b21a8}.disc{margin-top:18px;padding:9px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;font-size:8px;color:#6b7280;line-height:1.6}.hash{font-family:monospace;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}@media print{body{padding:8mm};@page{size:A4;margin:10mm}}</style></head><body><div class="hdr"><div><div style="font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:#64748b;margin-bottom:3px">CONFIDENTIAL — AUTHORISED USE ONLY</div><h1>△ RINGTRACE</h1><div style="font-size:11px;color:#64748b;margin-top:2px">Transaction Intelligence &amp; Fraud Visualization</div></div><div style="text-align:right"><div class="ring">${score}</div><div class="meta"><div><strong>Generated:</strong> ${now}</div><div><strong>Risk Level:</strong> <span style="font-weight:700;color:${rc}">${rl}</span></div><div><strong>Audit Hash:</strong> <span class="hash">${hashDisplay}</span></div><div><strong>Processing:</strong> 100% Local (ODPC)</div></div></div></div><h2>Transaction Summary</h2><div class="stats"><div class="stat"><div class="stl">Transactions</div><div class="stv">${gd.txs.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Accounts</div><div class="stv">${gd.nodes.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Volume</div><div class="stv">KES ${(vol/1000).toFixed(0)}K</div></div><div class="stat"><div class="stl">Flagged</div><div class="stv" style="color:${allFlagged.size>0?"#dc2626":"#16a34a"}">${allFlagged.size}</div></div></div>${graphImg?`<h2>Network Graph</h2><img class="gi" src="${graphImg}" alt="Network graph"/>`:``}<h2>Forensic Findings</h2>${insights.map(i=>`<div class="fi" style="background:${sbg[i.severity.label]||"#f8fafc"};border-color:${sbd[i.severity.label]||"#e2e8f0"}"><div class="fc" style="color:${stx[i.severity.label]||"#374151"}">${i.severity.label} · ${i.code}</div><div class="ft">${i.title}</div><div class="fd">${i.detail}</div><div class="fr">Regulatory: ${i.regulatory}</div><div class="fa">${i.actions.map(a=>`→ ${a}`).join("<br/>")}</div></div>`).join("")}${flaggedTxs.length>0?`<h2>Flagged Transactions (${flaggedTxs.length})</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedTxs.slice(0,150).map(tx=>{const f=[];if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push(`<span class="pill p1">CYCLE</span>`);if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push(`<span class="pill p4">COLLUSION</span>`);if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push(`<span class="pill p2">HUB</span>`);if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push(`<span class="pill p3">VELOCITY</span>`);return`<tr><td>${tx.timestamp||"—"}</td><td><strong>${tx.sender}</strong></td><td><strong>${tx.receiver}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount||0).toLocaleString()}</td><td>${tx.channel||"—"}</td><td>${f.join("")}</td></tr>`;}).join("")}${flaggedTxs.length>150?`<tr><td colspan="6" style="text-align:center;color:#6b7280;font-style:italic">… ${flaggedTxs.length-150} more — export CSV for full data</td></tr>`:""}</tbody></table>`:""}${pats.verifiedHubs?.size?`<h2>Verified Corporate Entities (${pats.verifiedHubs.size})</h2><p style="font-size:10px;color:#374151">The following high-volume accounts were registered in the Trusted Entity Registry and exempted from the RT-002 aggregator alert: <strong>${[...pats.verifiedHubs].join(", ")}</strong>. These accounts remain actively monitored for circular flow (RT-001) and velocity structuring (RT-003).</p>`:""}<div class="disc"><strong>DISCLAIMER:</strong> RingTrace findings are statistical anomalies from automated graph analysis and do not constitute legal proof. Audit Hash <span class="hash">${hashDisplay}</span> uniquely identifies this dataset. Refer to CBK FRC at frc.go.ke for STR/CTR procedures.</div><script>window.onload=()=>window.print();</script></body></html>`;const win=window.open("","_blank","width=960,height=750");if(win){win.document.write(html);win.document.close();}};
+  const handleCaseImport=async pw=>{
+    try{
+      const payload=await decryptCase(caseModal.importEnvelope,pw);
+      if(!payload.txs)throw new Error("Invalid case payload.");
+      onImportCase(payload.txs); // Hands back to main component to run worker
+      setCaseModal(null);
+      setCaseError("");
+    }catch(e){setCaseError(e.message);}
+  };
+  
+  const generateSTR=async()=>{
+    if(!gd||!pats||!insights)return;setOpen(false);
+    const now=new Date(),dateStr=now.toLocaleDateString("en-KE",{day:"2-digit",month:"long",year:"numeric"});
+    const hashDisplay=await generateHashId(gd.txs,pats);
+    const ref=`RT-STR-${now.getFullYear()}${String(now.getMonth()+1).padStart(2,"0")}${String(now.getDate()).padStart(2,"0")}-${hashDisplay}`;
+    const allFlagged=allFlaggedSet(pats);
+    const vol=gd.txs.reduce((s,t)=>s+(t.amount||0),0);
+    const stamps=gd.txs.map(t=>t.timestamp).filter(Boolean).sort();
+    const period=stamps.length>=2?`${new Date(stamps[0]).toLocaleDateString("en-KE")} to ${new Date(stamps[stamps.length-1]).toLocaleDateString("en-KE")}`:"Not determinable";
+    const flaggedTxs=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
+    const verifiedList=pats.verifiedHubs?.size>0?`\n<h2>6. Verified Entities (Exempted from RT-002)</h2><p>The following account(s) were registered in the Trusted Entity Registry and exempted from the Aggregator Hub (RT-002) rule: <strong>${[...pats.verifiedHubs].join(", ")}</strong>. They remain monitored for all other pattern rules.</p>`:"";
+    
+    const html=`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><title>STR — ${ref}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Times New Roman',serif;font-size:11pt;color:#000;background:#fff;padding:25mm 20mm 20mm}.lh{text-align:center;border-bottom:3px double #000;padding-bottom:12px;margin-bottom:20px}.lh-t{font-size:22pt;font-weight:bold;letter-spacing:.15em;font-family:Arial}.lh-s{font-size:10pt;color:#444;margin-top:4px}.lh-b{display:inline-block;padding:3px 14px;border:1.5px solid #000;font-size:9pt;font-weight:bold;margin-top:6px;letter-spacing:.12em}.ref{display:flex;justify-content:space-between;font-size:9pt;color:#333;margin-bottom:16px;font-family:Arial}.addr{margin-bottom:20px;line-height:1.8}.subj{font-weight:bold;text-decoration:underline;margin-bottom:16px}h2{font-size:12pt;font-weight:bold;margin:18px 0 8px;text-transform:uppercase;border-bottom:1px solid #000;padding-bottom:3px;font-family:Arial;letter-spacing:.06em}p{line-height:1.7;margin-bottom:10px;text-align:justify}table{width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:12px;font-family:Arial}th{background:#000;color:#fff;padding:5px 8px;text-align:left;font-size:8pt;letter-spacing:.06em}td{padding:4px 8px;border:1px solid #ccc}tr:nth-child(even)td{background:#f8f8f8}.flag{display:inline-block;padding:1px 5px;border:1px solid #000;font-size:8pt;font-weight:bold;margin:1px}.decl{margin-top:20px;border:1px solid #000;padding:12px;background:#f9f9f9}.sig{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:30px}.sl{border-top:1px solid #000;padding-top:4px;margin-top:40px;font-size:9pt}.conf{text-align:center;font-size:8pt;letter-spacing:.15em;color:#666;margin-bottom:12px}.hash{font-family:monospace;font-size:8pt;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}@media print{body{padding:10mm};@page{size:A4;margin:12mm}}</style></head><body><div class="conf">STRICTLY CONFIDENTIAL — FOR AUTHORISED REGULATORY USE ONLY</div><div class="lh"><div class="lh-t">△ RINGTRACE</div><div class="lh-s">Automated Transaction Intelligence System · Kenya</div><div class="lh-b">SUSPICIOUS TRANSACTION REPORT</div></div><div class="ref"><span><strong>STR Reference:</strong> ${ref}</span><span><strong>Audit Hash:</strong> <span class="hash">${hashDisplay}</span></span><span><strong>Date:</strong> ${dateStr}</span></div><div class="addr"><strong>TO:</strong> The Director<br/>Financial Reporting Centre (FRC)<br/>P.O. Box 61395 — 00200, Nairobi, Kenya<br/><em>frc.go.ke</em><br/><br/><strong>FROM:</strong> Automated Analysis System — RingTrace v0.8.0<br/><strong>RE:</strong> STR — ${allFlagged.size} Implicated Account(s)</div><div class="subj">SUBJECT: SUSPICIOUS TRANSACTION REPORT — ${insights.some(i=>i.severity.label==="CRITICAL"||i.severity.label==="COLLUSION")?"CRITICAL PRIORITY":"HIGH PRIORITY"}</div><h2>1. Introduction</h2><p>This STR is submitted pursuant to POCAMLA 2009 S.44 and the Financial Reporting Centre Act 2012. Automated graph-topology analysis of ${gd.txs.length.toLocaleString()} financial transaction records covering <strong>${period}</strong> identified patterns consistent with suspicious financial activity. Analysis integrity is verified by Audit Hash <span class="hash">${hashDisplay}</span>.</p><h2>2. Findings</h2>${insights.filter(i=>i.severity.label!=="CLEAN"&&i.severity.label!=="VERIFIED").map(i=>`<p><strong>${i.code} — ${i.title}:</strong> ${i.detail} <em>Regulatory: ${i.regulatory}.</em></p>`).join("")}<h2>3. Statistics</h2><table><tr><th>Metric</th><th>Value</th></tr><tr><td>Transactions analysed</td><td>${gd.txs.length.toLocaleString()}</td></tr><tr><td>Unique accounts</td><td>${gd.nodes.length.toLocaleString()}</td></tr><tr><td>Total volume</td><td>KES ${vol.toLocaleString()}</td></tr><tr><td>Flagged transactions</td><td>${flaggedTxs.length.toLocaleString()}</td></tr><tr><td>Implicated accounts</td><td>${allFlagged.size}</td></tr><tr><td>Verified entities (exempted)</td><td>${pats.verifiedHubs?.size||0}</td></tr><tr><td>Analysis period</td><td>${period}</td></tr><tr><td>Audit Hash ID</td><td><span class="hash">${hashDisplay}</span></td></tr></table><h2>4. Flagged Transactions (first 100)</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedTxs.slice(0,100).map(tx=>{
+      const f=[];
+      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push(`<span class="flag">RT-001</span>`);
+      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push(`<span class="flag">RT-006</span>`);
+      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push(`<span class="flag">RT-004</span>`);
+      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push(`<span class="flag">RT-002</span>`);
+      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push(`<span class="flag">RT-005</span>`);
+      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push(`<span class="flag">RT-003</span>`);
+      return`<tr><td>${tx.timestamp||"—"}</td><td><strong>${tx.sender}</strong></td><td><strong>${tx.receiver}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount||0).toLocaleString()}</td><td>${tx.channel||"—"}</td><td>${f.join("")}</td></tr>`;
+    }).join("")}${flaggedTxs.length>100?`<tr><td colspan="6" style="text-align:center;font-style:italic;color:#666">… ${flaggedTxs.length-100} more. Export full CSV for complete dataset.</td></tr>`:""}</tbody></table><h2>5. Recommended Actions</h2><table><tr><th>#</th><th>Action</th><th>Urgency</th></tr>${insights.filter(i=>i.severity.label!=="CLEAN"&&i.severity.label!=="VERIFIED").flatMap((i,ii)=>i.actions.map((a,j)=>`<tr><td>${ii+1}.${j+1}</td><td>${a}</td><td>${i.severity.label==="CRITICAL"||i.severity.label==="COLLUSION"?"IMMEDIATE":"HIGH"}</td></tr>`)).join("")}</table>${verifiedList}<div class="decl"><strong>DECLARATION:</strong> This report was generated by RingTrace automated transaction analysis software. Findings represent statistical anomalies and do not constitute legal proof. Disclosing this report to any subject account holder may constitute a tipping-off offence under POCAMLA S.47.</div><div class="sig"><div><div class="sl">Compliance Officer Signature</div><div class="sl" style="margin-top:10px">Name / Designation</div></div><div><div class="sl">Date of Submission to FRC</div><div class="sl" style="margin-top:10px">Institution Stamp</div></div></div><script>window.onload=()=>window.print();</script></body></html>`;
+    const win=window.open("","_blank","width=960,height=750");if(win){win.document.write(html);win.document.close();}
+  };
+
+  const exportPoliceReport=async()=>{
+    if(!gd||!pats)return;setOpen(false);
+    const score=riskScore(pats),rc=riskColor(score),rl=riskLabel(score);
+    const hashDisplay=await generateHashId(gd.txs,pats);
+    const now=new Date().toLocaleString("en-KE",{dateStyle:"full",timeStyle:"short"});
+    const vol=gd.txs.reduce((s,t)=>s+(t.amount||0),0);
+    const graphImg=captureSVG()||"";
+    const allFlagged=allFlaggedSet(pats);
+    const flaggedTxs=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
+    const sbg={CRITICAL:"#fff1f2",HIGH:"#fffbeb",COLLUSION:"#faf5ff",VERIFIED:"#f0fdf4",CLEAN:"#f0fdf4"};
+    const sbd={CRITICAL:"#fca5a5",HIGH:"#fcd34d",COLLUSION:"#d8b4fe",VERIFIED:"#86efac",CLEAN:"#86efac"};
+    const stx={CRITICAL:"#991b1b",HIGH:"#92400e",COLLUSION:"#6b21a8",VERIFIED:"#14532d",CLEAN:"#14532d"};
+    
+    const html=`<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>RingTrace Report</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#111;background:#fff;padding:18mm}h1{font-size:24px;font-weight:900;letter-spacing:.1em;color:#0f172a;font-family:Arial}h2{font-size:13px;font-weight:700;color:#1e293b;margin:16px 0 7px;border-bottom:1.5px solid #e2e8f0;padding-bottom:3px;text-transform:uppercase;letter-spacing:.05em}.hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px;padding-bottom:12px;border-bottom:2px solid #0f172a}.meta{font-size:10px;color:#6b7280;line-height:1.9}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:9px 11px}.stl{font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:#94a3b8;margin-bottom:2px}.stv{font-size:17px;font-weight:700;font-family:monospace;color:#0f172a}.ring{width:52px;height:52px;border-radius:50%;border:3px solid ${rc};display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:${rc};float:right;margin-left:10px}.fi{margin-bottom:10px;padding:9px 11px;border-radius:5px;border-left:4px solid}.fc{font-size:8px;letter-spacing:.12em;text-transform:uppercase;font-weight:700;margin-bottom:3px}.ft{font-size:12px;font-weight:700;margin-bottom:4px}.fd{font-size:10px;line-height:1.6;color:#374151;margin-bottom:5px}.fr{font-size:9px;color:#6b7280;font-style:italic;margin-bottom:4px}.fa{font-size:9px;color:#374151;line-height:1.7}.gi{width:100%;border:1px solid #e2e8f0;border-radius:5px;margin-bottom:14px}table{width:100%;border-collapse:collapse;font-size:9.5px}th{background:#0f172a;color:#fff;padding:5px 7px;text-align:left;font-size:8px;letter-spacing:.07em;text-transform:uppercase}td{padding:4px 7px;border:1px solid #f1f5f9}tr:nth-child(even)td{background:#f8fafc}.pill{display:inline-block;padding:1px 5px;border-radius:3px;font-size:8px;font-weight:700;margin:1px}.p1{background:#fee2e2;color:#991b1b}.p2{background:#fef3c7;color:#92400e}.p3{background:#dbeafe;color:#1e40af}.p4{background:#f3e8ff;color:#6b21a8}.disc{margin-top:18px;padding:9px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;font-size:8px;color:#6b7280;line-height:1.6}.hash{font-family:monospace;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}@media print{body{padding:8mm};@page{size:A4;margin:10mm}}</style></head><body><div class="hdr"><div><div style="font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:#64748b;margin-bottom:3px">CONFIDENTIAL — AUTHORISED USE ONLY</div><h1>△ RINGTRACE</h1><div style="font-size:11px;color:#64748b;margin-top:2px">Transaction Intelligence &amp; Fraud Visualization</div></div><div style="text-align:right"><div class="ring">${score}</div><div class="meta"><div><strong>Generated:</strong> ${now}</div><div><strong>Risk Level:</strong> <span style="font-weight:700;color:${rc}">${rl}</span></div><div><strong>Audit Hash:</strong> <span class="hash">${hashDisplay}</span></div><div><strong>Processing:</strong> 100% Local (ODPC)</div></div></div></div><h2>Transaction Summary</h2><div class="stats"><div class="stat"><div class="stl">Transactions</div><div class="stv">${gd.txs.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Accounts</div><div class="stv">${gd.nodes.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Volume</div><div class="stv">KES ${(vol/1000).toFixed(0)}K</div></div><div class="stat"><div class="stl">Flagged</div><div class="stv" style="color:${allFlagged.size>0?"#dc2626":"#16a34a"}">${allFlagged.size}</div></div></div>${graphImg?`<h2>Network Graph</h2><img class="gi" src="${graphImg}" alt="Network graph"/>`:``}<h2>Forensic Findings</h2>${insights.map(i=>`<div class="fi" style="background:${sbg[i.severity.label]||"#f8fafc"};border-color:${sbd[i.severity.label]||"#e2e8f0"}"><div class="fc" style="color:${stx[i.severity.label]||"#374151"}">${i.severity.label} · ${i.code}</div><div class="ft">${i.title}</div><div class="fd">${i.detail}</div><div class="fr">Regulatory: ${i.regulatory}</div><div class="fa">${i.actions.map(a=>`→ ${a}`).join("<br/>")}</div></div>`).join("")}${flaggedTxs.length>0?`<h2>Flagged Transactions (${flaggedTxs.length})</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedTxs.slice(0,150).map(tx=>{
+      const f=[];
+      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push(`<span class="pill p1">CYCLE</span>`);
+      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push(`<span class="pill p1">SCATTER</span>`);
+      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push(`<span class="pill p4">COLLUSION</span>`);
+      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push(`<span class="pill p2">HUB</span>`);
+      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push(`<span class="pill p2">PIPE</span>`);
+      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push(`<span class="pill p3">VELOCITY</span>`);
+      return`<tr><td>${tx.timestamp||"—"}</td><td><strong>${tx.sender}</strong></td><td><strong>${tx.receiver}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount||0).toLocaleString()}</td><td>${tx.channel||"—"}</td><td>${f.join("")}</td></tr>`;
+    }).join("")}${flaggedTxs.length>150?`<tr><td colspan="6" style="text-align:center;color:#6b7280;font-style:italic">… ${flaggedTxs.length-150} more — export CSV for full data</td></tr>`:""}</tbody></table>`:""}${pats.verifiedHubs?.size?`<h2>Verified Corporate Entities (${pats.verifiedHubs.size})</h2><p style="font-size:10px;color:#374151">The following high-volume accounts were registered in the Trusted Entity Registry and exempted from the RT-002 aggregator alert: <strong>${[...pats.verifiedHubs].join(", ")}</strong>. These accounts remain actively monitored for circular flow (RT-001) and velocity structuring (RT-003).</p>`:""}<div class="disc"><strong>DISCLAIMER:</strong> RingTrace findings are statistical anomalies from automated graph analysis and do not constitute legal proof. Audit Hash <span class="hash">${hashDisplay}</span> uniquely identifies this dataset. Refer to CBK FRC at frc.go.ke for STR/CTR procedures.</div><script>window.onload=()=>window.print();</script></body></html>`;
+    const win=window.open("","_blank","width=960,height=750");if(win){win.document.write(html);win.document.close();}
+  };
+
   return(
     <>
       <div style={{position:"relative"}}>
@@ -958,7 +971,7 @@ function Toast({messages,onDismiss}){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MAIN APP — Piece 2: trustedEntities state + reactive re-analysis on change
+// MAIN APP 
 // ═══════════════════════════════════════════════════════════════════════════════
 export default function RingTrace(){
   const[gd,setGd]               =useState(null);
@@ -973,12 +986,18 @@ export default function RingTrace(){
   const[sniperMode,setSniperMode]=useState(false);
   const[ingestStats,setIngestStats]=useState(null);
   const[logExpanded,setLogExpanded]=useState(false);
-  // PIECE 2: Dynamic Memory — trustedEntities drives the engine intercept
+  
   const[trustedEntities,setTrustedEntities]=useState(new Set());
+  const[uboMap,setUboMap]=useState(null); 
+  const[uboMeta,setUboMeta]=useState(null); 
+  const[uboExpanded,setUboExpanded]=useState(false);
+  
+  const[processing,setProcessing]=useState(false);
 
   const minAmountRef=useRef(1000);
   const rawCsvRef=useRef(null);
   const sniperAutoRef=useRef(false);
+  const uboMapRef=useRef(null);
   const svgRef=useRef(null),linkRef=useRef(null),nodeRef=useRef(null);
 
   useEffect(()=>{
@@ -1001,40 +1020,91 @@ export default function RingTrace(){
   const addToast=useCallback((text,type="warning")=>{const id=Date.now()+Math.random();setToasts(p=>[...p,{id,text,type}]);setTimeout(()=>setToasts(p=>p.filter(t=>t.id!==id)),7000);},[]);
   const dismissToast=useCallback(id=>setToasts(p=>p.filter(t=>t.id!==id)),[]);
 
-  // PIECE 2: applyAnalysis passes trustedEntities into detectPatterns
-  const applyAnalysis=useCallback((txs,te=new Set())=>{
-    const{nodes,edges}=buildGraph(txs);
-    const p=detectPatterns(txs,nodes,edges,te);
-    setGd({nodes,edges,txs});setPats(p);setInsights(buildInsights(p,nodes,edges,txs));setSel(null);
-    if(nodes.length>2000&&!sniperAutoRef.current){
-      sniperAutoRef.current=true;setSniperMode(true);
-      const flagged=new Set([...p.cycles,...p.hubs,...p.velocityNodes,...(p.collusionNodes||[])]);
-      const sIds=new Set(flagged);edges.forEach(e=>{if(flagged.has(e.source))sIds.add(e.target);if(flagged.has(e.target))sIds.add(e.source);});
-      setTimeout(()=>addToast(`Large graph (${nodes.length.toLocaleString()} nodes). ◎ SNIPER MODE auto-enabled.`,"warning"),200);
-    }
-    return true;
-  },[addToast]);
+  const yieldUI=()=>new Promise(r=>setTimeout(r,0));
 
-  // PIECE 2: React rule — when trustedEntities changes, re-run analysis immediately (no re-upload needed)
+  // ── Web Worker Handshake ──
+  const applyAnalysis = useCallback((txs, te = new Set()) => {
+    setProcessing(true);
+    
+    // We instantiate the background worker from the public folder
+    const worker = new Worker('/graphWorker.js');
+    
+    worker.onmessage = (e) => {
+      const { nodes, edges, pats: rawPats } = e.data;
+      
+      // Rehydrate the arrays back into Javascript Sets
+      const reconstructedPats = {
+        hubs: new Set(rawPats.hubs),
+        verifiedHubs: new Set(rawPats.verifiedHubs),
+        velocityNodes: new Set(rawPats.velocityNodes),
+        velocityPairs: rawPats.velocityPairs,
+        cycles: new Set(rawPats.cycles),
+        collusionNodes: new Set(rawPats.collusionNodes),
+        passthroughNodes: new Set(rawPats.passthroughNodes),
+        scatterNodes: new Set(rawPats.scatterNodes),
+        hasPreciseTime: rawPats.hasPreciseTime
+      };
+      
+      const ins = buildInsights(reconstructedPats, nodes, edges, txs);
+      
+      setGd({ nodes, edges, txs });
+      setPats(reconstructedPats);
+      setInsights(ins);
+      setSel(null);
+      
+      if(nodes.length > 2000 && !sniperAutoRef.current){
+        sniperAutoRef.current = true;
+        setSniperMode(true);
+        setTimeout(()=>addToast(`Large graph (${nodes.length.toLocaleString()} nodes). ◎ SNIPER MODE auto-enabled.`, "warning"), 200);
+      }
+      setProcessing(false);
+      worker.terminate();
+    };
+
+    worker.onerror = (err) => {
+      console.error(err);
+      addToast("Worker failed to process dataset. Try refreshing.", "error");
+      setProcessing(false);
+      worker.terminate();
+    };
+
+    // Send the raw data across the thread boundary
+    worker.postMessage({ 
+      txs: txs, 
+      trustedEntitiesArray: Array.from(te) 
+    });
+  }, [addToast]);
+
   useEffect(()=>{
     if(rawCsvRef.current){
-      try{
-        const{txs,stats}=normalizeCSV(rawCsvRef.current,minAmountRef.current);
-        setIngestStats(stats);
-        if(txs.length){const{nodes,edges}=buildGraph(txs);const p=detectPatterns(txs,nodes,edges,trustedEntities);setGd({nodes,edges,txs});setPats(p);setInsights(buildInsights(p,nodes,edges,txs));setSel(null);}
-      }catch{}
+      (async()=>{
+        setProcessing(true);
+        try{
+          await yieldUI();
+          const{txs,stats}=normalizeCSV(rawCsvRef.current,minAmountRef.current,uboMapRef.current);
+          setIngestStats(stats);
+          if(txs.length){
+            applyAnalysis(txs,trustedEntities);
+          } else {
+             setProcessing(false);
+          }
+        }catch(e){ setProcessing(false); }
+      })();
     }
-  },[trustedEntities]);// eslint-disable-line
+  },[trustedEntities,uboMap]);// eslint-disable-line
 
-  const load=useCallback((csv,file=null)=>{
+  const load=useCallback(async(csv,file=null)=>{
     if(file){const v=validateFile(file,csv);v.errors.forEach(e=>addToast(e,"error"));v.warnings.forEach(w=>addToast(w,"warning"));if(!v.valid)return;}
     rawCsvRef.current=csv;
+    setProcessing(true);
     try{
-      const{txs,stats}=normalizeCSV(csv,minAmountRef.current);
+      await yieldUI();
+      const{txs,stats}=normalizeCSV(csv,minAmountRef.current,uboMapRef.current);
       setIngestStats(stats);
-      if(!txs.length){addToast(`No transactions above KES ${minAmountRef.current.toLocaleString()}. Lower the Min KES filter.`,"warning");return;}
+      if(!txs.length){addToast(`No transactions above KES ${minAmountRef.current.toLocaleString()}. Lower the Min KES filter.`,"warning");setProcessing(false);return;}
       applyAnalysis(txs,trustedEntities);
     }catch(e){
+      setProcessing(false);
       if(e.message==="__WIZARD__"){try{const{headers,rows}=rowsFromCSV(csv);setWizardData({headers,rows,filename:file?.name||"uploaded file"});}catch(e2){addToast("Parse error: "+e2.message,"error");}}
       else addToast("Parse error: "+e.message,"error");
     }
@@ -1042,13 +1112,12 @@ export default function RingTrace(){
 
   const handleWizardConfirm=useCallback(colMap=>{
     setWizardData(null);
-    try{const{headers,rows}=rowsFromCSV(rawCsvRef.current);const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmountRef.current);if(!txs.length){addToast("No valid transactions found with that mapping.","error");return;}setIngestStats({totalDetected:rows.length,processed:txs.length,skipped:Math.max(0,rows.length-txs.length),reasons});addToast(`Mapping confirmed. Loaded ${txs.length.toLocaleString()} transaction(s).`,"warning");applyAnalysis(txs,trustedEntities);}
+    try{const{headers,rows}=rowsFromCSV(rawCsvRef.current);const{txs,reasons}=buildTxsFromMapping(headers,rows,colMap,minAmountRef.current,uboMapRef.current);if(!txs.length){addToast("No valid transactions found with that mapping.","error");return;}setIngestStats({totalDetected:rows.length,processed:txs.length,skipped:Math.max(0,rows.length-txs.length),reasons});addToast(`Mapping confirmed. Loaded ${txs.length.toLocaleString()} transaction(s).`,"warning");applyAnalysis(txs,trustedEntities);}
     catch(e){addToast("Mapping error: "+e.message,"error");}
   },[addToast,applyAnalysis,trustedEntities]);
 
   const handleMinAmountChange=useCallback(val=>{const n=Math.max(0,parseInt(val)||0);setMinAmount(n);minAmountRef.current=n;if(rawCsvRef.current)load(rawCsvRef.current);},[load]);
 
-  // PIECE 2: Registry add/remove — each triggers the useEffect above
   const handleAddTrusted=useCallback(id=>{
     setTrustedEntities(prev=>{const next=new Set(prev);next.add(id);return next;});
     addToast(`✓ ${id} added to Trusted Entity Registry. Risk Score recalculating…`,"warning");
@@ -1059,17 +1128,50 @@ export default function RingTrace(){
     addToast(`${id} removed from registry. Risk Score recalculating…`,"warning");
   },[addToast]);
 
-  const handleImportCase=useCallback((newGd,newPats,newIns)=>{setGd(newGd);setPats(newPats);setInsights(newIns);setSel(null);addToast("Case loaded successfully from .rtcase file.","warning");},[addToast]);
+  // Case import triggers full re-analysis via worker
+  const handleImportCase=useCallback((importedTxs)=>{
+    applyAnalysis(importedTxs, trustedEntities);
+    addToast("Case loaded successfully. Re-running forensics…","warning");
+  },[addToast, applyAnalysis, trustedEntities]);
+
+  const handleUboUpload=useCallback(file=>{
+    if(!file)return;
+    const r=new FileReader();
+    r.onload=ev=>{
+      try{
+        const raw=String(ev.target.result||"").replace(/^\uFEFF/,"");
+        const lines=raw.split(/\r?\n/).filter(l=>l.trim());
+        if(lines.length<2)throw new Error("UBO file needs header + at least one row.");
+        const m=new Map();
+        for(let i=1;i<lines.length;i++){
+          const cols=parseCSVLine(lines[i]);
+          if(cols.length<2)continue;
+          const company=(cols[0]||"").trim().toUpperCase();
+          const ubo=(cols[1]||"").trim();
+          if(!company||!ubo)continue;
+          m.set(company,ubo);
+        }
+        if(!m.size)throw new Error("No valid company→UBO rows parsed.");
+        uboMapRef.current=m;setUboMap(m);setUboMeta({filename:file.name,count:m.size});setUboExpanded(true);
+        addToast(`✓ Corporate Registry loaded: ${m.size} company → UBO mapping(s). Re-running analysis…`,"warning");
+      }catch(e){addToast("UBO parse error: "+e.message,"error");}
+    };
+    r.readAsText(file);
+  },[addToast]);
+  const handleUboClear=useCallback(()=>{
+    uboMapRef.current=null;setUboMap(null);setUboMeta(null);
+    addToast("Corporate Registry cleared. Re-running analysis…","warning");
+  },[addToast]);
+
 
   const reset=useCallback(()=>{
     setGd(null);setPats(null);setInsights([]);setSel(null);setToasts([]);setWizardData(null);
     setFullscreen(false);setSniperMode(false);sniperAutoRef.current=false;
-    // NOTE: trustedEntities is intentionally preserved across resets — investigators keep their registry
     rawCsvRef.current=null;const inp=document.getElementById("rt-f");if(inp)inp.value="";
     try{if(document.exitFullscreen)document.exitFullscreen().catch(()=>{});}catch{}
   },[]);
 
-  // ── D3 Force Graph — Piece 4: verifiedHubs get emerald green, glow-green filter ──
+  // ── D3 Force Graph ──
   useEffect(()=>{
     if(!gd||!pats||!svgRef.current)return;
     let renderNodes=gd.nodes,renderEdges=gd.edges;
@@ -1082,8 +1184,8 @@ export default function RingTrace(){
     pat.append("circle").attr("cx",12).attr("cy",12).attr("r",.6).attr("fill","#0d1e38");
     svg.append("rect").attr("width","100%").attr("height","100%").attr("fill","url(#dg)");
     const mkGlow=(id,blur=4)=>{const f=defs.append("filter").attr("id",id).attr("x","-60%").attr("y","-60%").attr("width","220%").attr("height","220%");f.append("feGaussianBlur").attr("stdDeviation",blur).attr("result","blur");const m=f.append("feMerge");m.append("feMergeNode").attr("in","blur");m.append("feMergeNode").attr("in","SourceGraphic");};
-    mkGlow("glow-red",4);mkGlow("glow-amber",4);mkGlow("glow-purple",5);mkGlow("glow-cyan",3);mkGlow("glow-green",5); // ← emerald glow for verified
-    [["c","#ef4444"],["h","#f59e0b"],["v","#06b6d4"],["x","#a855f7"],["e","#10b981"],["n","#1d4ed8"]].forEach(([id,col])=>{
+    mkGlow("glow-red",4);mkGlow("glow-amber",4);mkGlow("glow-purple",5);mkGlow("glow-cyan",3);mkGlow("glow-green",5); 
+    [["c","#ef4444"],["h","#f59e0b"],["v","#06b6d4"],["x","#a855f7"],["e","#10b981"],["n","#1d4ed8"],["p","#fbbf24"],["s","#ff4444"]].forEach(([id,col])=>{
       defs.append("marker").attr("id","a"+id).attr("viewBox","0 -4 8 8").attr("refX",28).attr("refY",0).attr("markerWidth",5).attr("markerHeight",5).attr("orient","auto")
         .append("path").attr("d","M0,-3.5L7,0L0,3.5Z").attr("fill",col).attr("fill-opacity",.9);
     });
@@ -1091,22 +1193,22 @@ export default function RingTrace(){
     svg.call(d3.zoom().scaleExtent([.1,8]).on("zoom",ev=>g.attr("transform",ev.transform)));
     const sim=d3.forceSimulation(simNodes).force("link",d3.forceLink(simEdges).id(d=>d.id).distance(90).strength(.3)).force("charge",d3.forceManyBody().strength(-320)).force("center",d3.forceCenter(W/2,H/2)).force("x",d3.forceX(W/2).strength(.04)).force("y",d3.forceY(H/2).strength(.04)).force("collide",d3.forceCollide().radius(d=>nR(d,pats)+8));
     const link=g.append("g").selectAll("line").data(simEdges).join("line")
-      .attr("stroke",d=>{const s=d.source,t=d.target;if(pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t))return"#059669";if(pats.collusionNodes?.has(s)&&pats.collusionNodes?.has(t))return"#a855f7";if(pats.cycles.has(s)&&pats.cycles.has(t))return"#ef4444";if(pats.hubs.has(s)||pats.hubs.has(t))return"#b45309";if(pats.velocityNodes.has(s)||pats.velocityNodes.has(t))return"#0891b2";return"#1a3460";})
+      .attr("stroke",d=>{const s=d.source,t=d.target;if(pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t))return"#059669";if(pats.scatterNodes?.has(s)&&pats.scatterNodes?.has(t))return"#ef4444";if(pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t))return"#f59e0b";if(pats.collusionNodes?.has(s)&&pats.collusionNodes?.has(t))return"#a855f7";if(pats.cycles.has(s)&&pats.cycles.has(t))return"#ef4444";if(pats.hubs.has(s)||pats.hubs.has(t))return"#b45309";if(pats.velocityNodes.has(s)||pats.velocityNodes.has(t))return"#0891b2";return"#1a3460";})
       .attr("stroke-opacity",.7).attr("stroke-width",d=>Math.max(.6,Math.min(3.5,Math.log10((d.amount||1)+1)*.7)));
     const node=g.append("g").selectAll("g").data(simNodes).join("g").style("cursor","pointer")
       .call(d3.drag().on("start",(ev,d)=>{if(!ev.active)sim.alphaTarget(.3).restart();d.fx=d.x;d.fy=d.y;}).on("drag",(ev,d)=>{d.fx=ev.x;d.fy=ev.y;}).on("end",(ev,d)=>{if(!ev.active)sim.alphaTarget(0);d.fx=null;d.fy=null;}))
       .on("click",(ev,d)=>{ev.stopPropagation();setSel(d);});
-    // Outer pulse ring — emerald for verified, colour-matched for others
+    
     node.filter(d=>nGlow(d,pats)||pats.velocityNodes.has(d.id)).append("circle").attr("r",d=>nR(d,pats)+11).attr("fill","none").attr("stroke",d=>nS(d,pats)).attr("stroke-width",.8).attr("stroke-opacity",.25).attr("stroke-dasharray","5 4");
-    // Inner glow halo
-    node.filter(d=>nGlow(d,pats)).append("circle").attr("r",d=>nR(d,pats)+4).attr("fill",d=>nS(d,pats)+"22").attr("filter",d=>pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)");
-    // Main circle
-    node.append("circle").attr("r",d=>nR(d,pats)).attr("fill",d=>nF(d,pats)).attr("stroke",d=>nS(d,pats)).attr("stroke-width",d=>nGlow(d,pats)?2:1.2).attr("filter",d=>nGlow(d,pats)?(pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)"):pats.velocityNodes.has(d.id)?"url(#glow-cyan)":null);
-    // Label
+    
+    node.filter(d=>nGlow(d,pats)).append("circle").attr("r",d=>nR(d,pats)+4).attr("fill",d=>nS(d,pats)+"22").attr("filter",d=>pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)");
+    
+    node.append("circle").attr("r",d=>nR(d,pats)).attr("fill",d=>nF(d,pats)).attr("stroke",d=>nS(d,pats)).attr("stroke-width",d=>nGlow(d,pats)?2:1.2).attr("filter",d=>nGlow(d,pats)?(pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)"):pats.velocityNodes.has(d.id)?"url(#glow-cyan)":null);
+    
     node.append("text").attr("text-anchor","middle").attr("dominant-baseline","central").attr("font-family","'JetBrains Mono',monospace").attr("font-size",d=>nR(d,pats)>=14?"9px":"7px").attr("font-weight","500").attr("fill","#daeeff").attr("pointer-events","none").text(d=>d.id.slice(-4));
     sim.on("tick",()=>{
       link.attr("x1",d=>d.source.x).attr("y1",d=>d.source.y).attr("x2",d=>d.target.x).attr("y2",d=>d.target.y)
-        .attr("marker-end",d=>{const s=d.source.id,t=d.target.id;return pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t)?"url(#ae)":pats.collusionNodes?.has(s)||pats.collusionNodes?.has(t)?"url(#ax)":pats.cycles.has(s)&&pats.cycles.has(t)?"url(#ac)":pats.hubs.has(s)||pats.hubs.has(t)?"url(#ah)":pats.velocityNodes.has(s)||pats.velocityNodes.has(t)?"url(#av)":"url(#an)";});
+        .attr("marker-end",d=>{const s=d.source.id,t=d.target.id;return pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t)?"url(#ae)":pats.scatterNodes?.has(s)||pats.scatterNodes?.has(t)?"url(#as)":pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t)?"url(#ap)":pats.collusionNodes?.has(s)||pats.collusionNodes?.has(t)?"url(#ax)":pats.cycles.has(s)&&pats.cycles.has(t)?"url(#ac)":pats.hubs.has(s)||pats.hubs.has(t)?"url(#ah)":pats.velocityNodes.has(s)||pats.velocityNodes.has(t)?"url(#av)":"url(#an)";});
       node.attr("transform",d=>`translate(${d.x??0},${d.y??0})`);
     });
     linkRef.current=link;nodeRef.current=node;svg.on("click",()=>setSel(null));
@@ -1122,6 +1224,19 @@ export default function RingTrace(){
   return(
     <div style={{display:"flex",flexDirection:"column",height:"100vh",width:"100vw",background:"var(--bg)",color:"var(--tx1)",fontFamily:"'DM Sans',sans-serif",overflow:"hidden"}}>
       {wizardData&&<UploadWizard wizardData={wizardData} onConfirm={handleWizardConfirm} onCancel={()=>setWizardData(null)}/>}
+      {processing&&(
+        <div style={{position:"fixed",inset:0,zIndex:9999,background:"rgba(2,8,19,.72)",backdropFilter:"blur(4px)",display:"flex",alignItems:"center",justifyContent:"center",pointerEvents:"none"}}>
+          <div className="rt-card" style={{display:"flex",flexDirection:"column",alignItems:"center",gap:14,padding:"22px 30px",background:"var(--bg-r)",border:"1px solid var(--b2)",borderRadius:9,boxShadow:"0 12px 40px rgba(0,0,0,.5)"}}>
+            <svg width="42" height="42" viewBox="0 0 42 42" style={{animation:"rt-spin 1.4s linear infinite"}}>
+              <style>{`@keyframes rt-spin{to{transform:rotate(360deg)}}`}</style>
+              <circle cx="21" cy="21" r="17" fill="none" stroke="rgba(0,212,255,.15)" strokeWidth="2"/>
+              <circle cx="21" cy="21" r="17" fill="none" stroke="#00d4ff" strokeWidth="2" strokeDasharray="32 80" strokeLinecap="round"/>
+            </svg>
+            <div style={{fontSize:11,letterSpacing:"0.2em",textTransform:"uppercase",color:"#00d4ff",fontFamily:"'Rajdhani',sans-serif",fontWeight:700}}>Sniper Engine Analyzing</div>
+            <div style={{fontSize:10,color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace"}}>RT-001 · RT-002 · RT-003 · RT-004 · RT-005 · RT-006</div>
+          </div>
+        </div>
+      )}
 
       {/* Header */}
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"0 20px",height:52,borderBottom:"1px solid var(--b0)",background:"var(--bg-s)",flexShrink:0,position:"relative",zIndex:20}}>
@@ -1166,7 +1281,6 @@ export default function RingTrace(){
           {ingestStats && ingestStats.skipped > 0 && (
             <div style={{borderBottom:"1px solid var(--b0)", background: logExpanded ? "linear-gradient(180deg,rgba(16,185,129,.06),transparent)" : "transparent", flexShrink:0, transition:"all 0.2s"}}>
               
-              {/* Header (Always Visible, Click to Toggle) */}
               <button onClick={() => setLogExpanded(!logExpanded)} style={{width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", padding:"10px 14px", background:"none", border:"none", cursor:"pointer"}}>
                 <div style={{display:"flex", alignItems:"center", gap:6}}>
                   <div style={{width:6, height:6, borderRadius:"50%", background:"var(--green)", boxShadow: logExpanded ? "0 0 6px var(--green)" : "none"}}/>
@@ -1175,7 +1289,6 @@ export default function RingTrace(){
                 <div style={{fontSize:10, color:"var(--tx3)"}}>{logExpanded ? "▲" : "▼"}</div>
               </button>
 
-              {/* Body (Only visible when logExpanded is true) */}
               {logExpanded && (
                 <div className="rt-card" style={{padding:"0 14px 12px 14px"}}>
                   <div style={{display:"grid", gridTemplateColumns:"1fr auto", rowGap:4, fontSize:11, fontFamily:"'JetBrains Mono',monospace"}}>
@@ -1208,7 +1321,7 @@ export default function RingTrace(){
             </div>
           )}
 
-          {/* Dynamic Upload Zone - Shrinks when data is loaded */}
+          {/* Dynamic Upload Zone */}
           <div style={{padding:"12px 14px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
             <input id="rt-f" type="file" accept=".csv,.txt" style={{display:"none"}} onChange={onFile}/>
             
@@ -1230,10 +1343,38 @@ export default function RingTrace(){
             )}
           </div>
 
-          {/* Trust Registry - Collapses automatically during analysis */}
+          {/* UBO Corporate Registry */}
+          <div style={{borderBottom:"1px solid var(--b0)",flexShrink:0,background:uboExpanded?"linear-gradient(180deg,rgba(168,85,247,.05),transparent)":"transparent",transition:"all .2s"}}>
+            <input id="rt-ubo" type="file" accept=".csv,.txt" style={{display:"none"}} onChange={e=>{const f=e.target.files[0];if(f){handleUboUpload(f);e.target.value="";}}}/>
+            <button onClick={()=>setUboExpanded(x=>!x)} style={{width:"100%",display:"flex",alignItems:"center",justifyContent:"space-between",padding:"10px 14px",background:"none",border:"none",cursor:"pointer"}}>
+              <div style={{display:"flex",alignItems:"center",gap:6}}>
+                <div style={{width:6,height:6,borderRadius:"50%",background:uboMap?"var(--purple)":"var(--tx3)",boxShadow:uboMap?"0 0 6px var(--purple)":"none"}}/>
+                <div style={{fontSize:9,letterSpacing:"0.18em",textTransform:"uppercase",color:uboExpanded?"var(--purple)":"var(--tx2)",fontFamily:"'Rajdhani',sans-serif",fontWeight:700}}>UBO Registry {uboMap?`· ${uboMeta?.count||0}`:""}</div>
+              </div>
+              <div style={{fontSize:10,color:"var(--tx3)"}}>{uboExpanded?"▲":"▼"}</div>
+            </button>
+            {uboExpanded&&(
+              <div className="rt-card" style={{padding:"0 14px 12px 14px"}}>
+                {!uboMap?(
+                  <>
+                    <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.55,marginBottom:8}}>Merge shell companies to a single Ultimate Beneficial Owner. CSV format: <span style={{fontFamily:"'JetBrains Mono',monospace",color:"var(--tx1)"}}>company,ubo</span></div>
+                    <button className="rt-btn" onClick={()=>document.getElementById("rt-ubo").click()} style={{width:"100%",background:"rgba(168,85,247,.08)",border:"1px solid rgba(168,85,247,.3)",borderRadius:5,padding:"7px 0",fontSize:10,color:"var(--purple)",cursor:"pointer",letterSpacing:"0.1em",fontFamily:"'Rajdhani',sans-serif",fontWeight:600}}>⬆ UPLOAD CORPORATE REGISTRY</button>
+                  </>
+                ):(
+                  <>
+                    <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.55,marginBottom:6}}><span style={{color:"var(--tx1)",fontWeight:600}}>{uboMeta?.filename}</span><br/>{uboMeta?.count} company → UBO mappings active. Shell companies are merged into super-nodes.</div>
+                    <div style={{display:"flex",gap:6}}>
+                      <button className="rt-btn" onClick={()=>document.getElementById("rt-ubo").click()} style={{flex:1,background:"none",border:"1px solid var(--b1)",borderRadius:4,padding:"5px 0",fontSize:9,color:"var(--tx2)",cursor:"pointer",fontFamily:"'JetBrains Mono',monospace"}}>⬆ REPLACE</button>
+                      <button className="rt-btn" onClick={handleUboClear} style={{flex:1,background:"none",border:"1px solid rgba(239,68,68,.3)",borderRadius:4,padding:"5px 0",fontSize:9,color:"#ef4444",cursor:"pointer",fontFamily:"'JetBrains Mono',monospace"}}>✕ CLEAR</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
           <TrustRegistry trustedEntities={trustedEntities} onAdd={handleAddTrusted} onRemove={handleRemoveTrusted} isLoaded={!!gd} />
 
-          {/* Findings with Accordion UI */}
           {insights.length>0&&(
             <div style={{padding:"12px 14px",flex:1,overflowY:"auto",display:"flex",flexDirection:"column",gap:0}}>
               <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:9,fontFamily:"'Rajdhani',sans-serif"}}>Findings</div>
@@ -1242,7 +1383,7 @@ export default function RingTrace(){
               ))}
             </div>
           )}
-          <div style={{padding:"8px 14px",borderTop:"1px solid var(--b0)",fontSize:8,color:"var(--tx3)",marginTop:"auto",fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>RINGTRACE v0.7 · 2026</div>
+          <div style={{padding:"8px 14px",borderTop:"1px solid var(--b0)",fontSize:8,color:"var(--tx3)",marginTop:"auto",fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>RINGTRACE v0.8.0 · 2026</div>
         </div>
 
         {/* Graph + Banner + Sliders */}
@@ -1253,16 +1394,18 @@ export default function RingTrace(){
             {!gd?<EmptyState onLoad={()=>load(SAMPLE_CSV,null)}/>:<svg ref={svgRef} style={{width:"100%",height:"100%"}}/>}
             {gd&&<div style={{position:"absolute",left:0,right:0,height:2,background:"linear-gradient(transparent,rgba(0,212,255,.12),transparent)",pointerEvents:"none",zIndex:3,animation:"rt-scan 10s linear infinite"}}/>}
 
-            {/* PIECE 5: Legend — includes verified entity entry */}
+            {/* PIECE 5: Legend — Updated for v1.0 Full Enterprise Spectrum */}
             {gd&&(
               <div style={{position:"absolute",bottom:14,right:14,background:"rgba(5,13,28,.92)",border:"1px solid var(--b1)",borderRadius:7,padding:"9px 12px",backdropFilter:"blur(8px)"}}>
                 <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:7,fontFamily:"'Rajdhani',sans-serif"}}>Node Type</div>
                 {[
                   ["#7f1d1d","#ef4444","Circular flow (ring)"],
+                  ["#7f1d1d","#ff4444","Lump-Sum scatter (ATO)"],
                   ["#2e1065","#a855f7","Agent collusion (SACCO)"],
                   ["#78350f","#f59e0b","Hub / aggregator"],
+                  ["#78350f","#fbbf24","Rapid pass-through (pipe)"],
                   ["#0c4a6e","#06b6d4","Velocity structuring"],
-                  ["#064e3b","#10b981","Verified corporate entity"],  // ← PIECE 5
+                  ["#064e3b","#10b981","Verified corporate entity"], 
                   ["#0f1f3d","#1d4ed8","Normal account"],
                 ].map(([f,s,l])=>(
                   <div key={l} style={{display:"flex",alignItems:"center",gap:7,fontSize:10,color:"var(--tx2)",marginBottom:5}}>
@@ -1274,7 +1417,7 @@ export default function RingTrace(){
               </div>
             )}
 
-            {/* PIECE 5: Node info panel — shows VERIFIED ENTITY status */}
+            {/* Node info panel — shows VERIFIED ENTITY status */}
             {sel&&pats&&(
               <div className="rt-card" style={{position:"absolute",top:14,right:14,background:"rgba(5,13,28,.95)",border:"1px solid var(--b1)",borderRadius:8,padding:"12px 14px",minWidth:225,maxWidth:260,backdropFilter:"blur(12px)",boxShadow:`0 0 20px ${nS(sel,pats)}22`}}>
                 <div style={{fontSize:12,fontWeight:700,color:nS(sel,pats),fontFamily:"'JetBrains Mono',monospace",marginBottom:9,letterSpacing:"0.04em"}}>{sel.id}</div>
@@ -1284,6 +1427,8 @@ export default function RingTrace(){
                   ["Transactions",selTxs.length],
                   ["Status",
                     pats.verifiedHubs?.has(sel.id)  ?"🟢 VERIFIED ENTITY":
+                    pats.scatterNodes?.has(sel.id)  ?"🚨 ATO SCATTER":
+                    pats.passthroughNodes?.has(sel.id)?"⚠ PASS-THROUGH":
                     pats.collusionNodes?.has(sel.id) ?"◈ COLLUSION":
                     pats.cycles.has(sel.id)          ?"⚠ IN CYCLE":
                     pats.hubs.has(sel.id)            ?"⚠ HUB NODE":
@@ -1292,7 +1437,7 @@ export default function RingTrace(){
                 ].map(([k,v])=>(
                   <div key={k} style={{display:"flex",justifyContent:"space-between",marginBottom:5}}>
                     <span style={{fontSize:10,color:"var(--tx3)"}}>{k}</span>
-                    <span style={{fontSize:10,fontFamily:"'JetBrains Mono',monospace",color:String(v).startsWith("⚠")||String(v).startsWith("◈")?"#f87171":String(v).startsWith("🟢")||String(v).startsWith("✓")?"#10b981":"var(--tx2)"}}>{v}</span>
+                    <span style={{fontSize:10,fontFamily:"'JetBrains Mono',monospace",color:String(v).startsWith("⚠")||String(v).startsWith("◈")||String(v).startsWith("🚨")?"#f87171":String(v).startsWith("🟢")||String(v).startsWith("✓")?"#10b981":"var(--tx2)"}}>{v}</span>
                   </div>
                 ))}
                 {pats.verifiedHubs?.has(sel.id)&&(
