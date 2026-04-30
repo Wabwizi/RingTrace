@@ -13,7 +13,7 @@ const GLOBAL_CSS = `
     --tx1:#daeeff; --tx2:#5b84b1; --tx3:#243a56;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg)}
+  html, body, #root {margin:0; padding:0; width:100%; height:100%; max-width:none; background:var(--bg)}
   ::-webkit-scrollbar{width:4px}
   ::-webkit-scrollbar-track{background:var(--bg-s)}
   ::-webkit-scrollbar-thumb{background:var(--b2);border-radius:2px}
@@ -1120,7 +1120,7 @@ export default function RingTrace(){
   const sniperCount=sniperData?sniperData.sniperNodes.length:0;
 
   return(
-    <div style={{display:"flex",flexDirection:"column",height:"100vh",background:"var(--bg)",color:"var(--tx1)",fontFamily:"'DM Sans',sans-serif",overflow:"hidden"}}>
+    <div style={{display:"flex",flexDirection:"column",height:"100vh",width:"100vw",background:"var(--bg)",color:"var(--tx1)",fontFamily:"'DM Sans',sans-serif",overflow:"hidden"}}>
       {wizardData&&<UploadWizard wizardData={wizardData} onConfirm={handleWizardConfirm} onCancel={()=>setWizardData(null)}/>}
 
       {/* Header */}
