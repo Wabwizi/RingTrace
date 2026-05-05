@@ -1,0 +1,66 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# RingTrace — Production HTTP Security Headers
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# This file is read by Netlify, Cloudflare Pages, and compatible static hosts.
+# For Vercel: mirror these into vercel.json under the "headers" key.
+# For Nginx: convert each directive to an add_header line.
+# For Caddy: add inside a header block.
+#
+# IMPORTANT: HTTP headers take precedence over <meta http-equiv> tags.
+# The index.html CSP meta tag is the DEV baseline (allows unsafe-inline for
+# Vite HMR). This file is the PROD hardened policy — unsafe-inline is GONE.
+# Vite production builds only emit <script type="module" src="..."> — no
+# inline scripts — so removing unsafe-inline is safe here.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+/*
+  # ── Content Security Policy (STRICT — production only) ───────────────────────
+  # Key differences from the meta-tag version:
+  #   - script-src: 'unsafe-inline' REMOVED → inline script injection blocked
+  #   - All other directives identical to meta-tag for consistency
+  Content-Security-Policy: default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; connect-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests;
+
+  # ── Transport Security ────────────────────────────────────────────────────────
+  # Force HTTPS for 2 years, apply to subdomains, submit to browser preload list.
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+
+  # ── Clickjacking prevention ────────────────────────────────────────────────
+  # DENY: this app should never be embedded in an <iframe>.
+  X-Frame-Options: DENY
+
+  # ── MIME-type sniffing prevention ─────────────────────────────────────────
+  # Stops browsers from guessing content-type (a classic XSS vector).
+  X-Content-Type-Options: nosniff
+
+  # ── Legacy XSS filter (IE/Edge) ───────────────────────────────────────────
+  X-XSS-Protection: 1; mode=block
+
+  # ── Referrer policy ───────────────────────────────────────────────────────
+  # Send origin only on same-origin; send nothing cross-origin.
+  # Prevents leaking the URL (which could contain sensitive identifiers) to
+  # any third-party resource (fonts, etc.).
+  Referrer-Policy: strict-origin-when-cross-origin
+
+  # ── Permissions policy ────────────────────────────────────────────────────
+  # Explicitly revoke every powerful browser API this forensic tool will never
+  # need. Even if an XSS payload runs, it cannot access camera, mic, etc.
+  Permissions-Policy: accelerometer=(), ambient-light-sensor=(), autoplay=(), battery=(), bluetooth=(), camera=(), display-capture=(), document-domain=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), sync-xhr=(), usb=(), xr-spatial-tracking=()
+
+  # ── Cross-Origin isolation headers ────────────────────────────────────────
+  # COOP: prevents other origins from gaining a reference to this window.
+  # COEP: requires all sub-resources to opt in (fonts.gstatic.com sends
+  #        Cross-Origin-Resource-Policy: cross-origin, so this is safe).
+  # Together they enable SharedArrayBuffer if ever needed and harden the
+  # process isolation boundary.
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+
+  # ── Resource policy ───────────────────────────────────────────────────────
+  # Prevents other origins from embedding this app's resources.
+  Cross-Origin-Resource-Policy: same-origin
+
+  # ── Cache control ─────────────────────────────────────────────────────────
+  # The service worker manages runtime caching. The HTML shell itself must
+  # NOT be cached by the browser so SW updates propagate immediately.
+  Cache-Control: no-cache, no-store, must-revalidate

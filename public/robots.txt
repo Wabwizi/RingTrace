@@ -1,0 +1,27 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# RingTrace robots.txt
+# ═══════════════════════════════════════════════════════════════════════════════
+# A forensic intelligence tool should not be indexed by search engines.
+# Keeping the app out of Google/Bing removes it as an attack surface for
+# threat actors who search for exposed instances of specific tools.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Deny all crawlers — no page of this app should ever appear in search results
+User-agent: *
+Disallow: /
+
+# Explicitly deny common security scanners and aggressive crawlers
+User-agent: AhrefsBot
+Disallow: /
+
+User-agent: SemrushBot
+Disallow: /
+
+User-agent: DotBot
+Disallow: /
+
+User-agent: MJ12bot
+Disallow: /
+
+User-agent: PetalBot
+Disallow: /
