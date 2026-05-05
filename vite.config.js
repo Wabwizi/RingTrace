@@ -134,10 +134,16 @@ export default defineConfig({
     // (2) smaller initial bundle, (3) dompurify isolated for easy audit.
     rollupOptions: {
       output: {
-        manualChunks: {
-          'vendor-react':    ['react', 'react-dom'],
-          'vendor-d3':       ['d3'],
-          'vendor-security': ['dompurify'],
+        manualChunks(id) {
+          if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/d3')) {
+            return 'vendor-d3';
+          }
+          if (id.includes('node_modules/dompurify')) {
+            return 'vendor-security';
+          }
         },
       },
     },
