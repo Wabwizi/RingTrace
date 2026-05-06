@@ -226,6 +226,17 @@ function escHtml(val){
     .replace(/'/g,"&#x27;");
 }
 
+// ─── Security: XML output encoding ──────────────────────────────────────────
+function escXml(val){
+  if(val===null||val===undefined)return"";
+  return String(val)
+    .replace(/&/g,"&amp;")
+    .replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;")
+    .replace(/'/g,"&apos;");
+}
+
 // ─── Security: CSV output encoding ──────────────────────────────────────────
 // Neutralises spreadsheet formula injection (CSV injection).
 // Excel/LibreOffice execute cell values beginning with = + - @ \t \r as formulas.
@@ -1307,6 +1318,74 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
     const a=document.createElement("a");a.download=`ringtrace_flagged_${Date.now()}.csv`;a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));a.click();setOpen(false);
   };
   
+  const exportGoAML=()=>{
+    if(!gd||!pats)return;
+    const allFlagged = allFlaggedSet(pats);
+    const fl=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
+    
+    const rentity_id = investigator?.caseId ? escXml(investigator.caseId) : "RINGTRACE-01";
+    const sub_date = new Date().toISOString().slice(0,19);
+    
+    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+    xml += `<report>\n`;
+    xml += `  <rentity_id>${rentity_id}</rentity_id>\n`;
+    xml += `  <submission_code>E</submission_code>\n`;
+    xml += `  <report_code>STR</report_code>\n`;
+    xml += `  <entity_reference>RT-${Date.now()}</entity_reference>\n`;
+    xml += `  <submission_date>${sub_date}</submission_date>\n`;
+    xml += `  <currency_code_local>KES</currency_code_local>\n`;
+
+    fl.forEach((tx, i) => {
+      const f = [];
+      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001");
+      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006");
+      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004");
+      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002");
+      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005");
+      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003");
+      
+      const reasonStr = `Flagged by RingTrace analysis. Codes: ${f.join(", ")}. Original Description: ${tx.meta?.rawDetails || ""}`;
+
+      xml += `  <transaction>\n`;
+      xml += `    <transactionnumber>RT-TXN-${Date.now()}-${i}</transactionnumber>\n`;
+      xml += `    <internal_ref_number>${tx.meta?.row || i}</internal_ref_number>\n`;
+      xml += `    <transaction_location>Kenya</transaction_location>\n`;
+      xml += `    <transaction_description>${escXml(reasonStr)}</transaction_description>\n`;
+      xml += `    <date_transaction>${tx.timestamp ? tx.timestamp.replace('.000Z', '') : sub_date}</date_transaction>\n`;
+      xml += `    <transmode_code>${escXml(tx.channel || "UNKNOWN")}</transmode_code>\n`;
+      xml += `    <amount_local>${tx.amount}</amount_local>\n`;
+      
+      xml += `    <t_from>\n`;
+      xml += `      <from_account>\n`;
+      xml += `        <account>\n`;
+      xml += `          <institution_name>${escXml(tx.channel || "UNKNOWN")}</institution_name>\n`;
+      xml += `          <account>${escXml(tx.sender)}</account>\n`;
+      if(tx.meta?.originalSender) xml += `          <account_name>${escXml(tx.meta.originalSender)}</account_name>\n`;
+      xml += `        </account>\n`;
+      xml += `      </from_account>\n`;
+      xml += `    </t_from>\n`;
+      
+      xml += `    <t_to>\n`;
+      xml += `      <to_account>\n`;
+      xml += `        <account>\n`;
+      xml += `          <institution_name>${escXml(tx.channel || "UNKNOWN")}</institution_name>\n`;
+      xml += `          <account>${escXml(tx.receiver)}</account>\n`;
+      if(tx.meta?.originalReceiver) xml += `          <account_name>${escXml(tx.meta.originalReceiver)}</account_name>\n`;
+      xml += `        </account>\n`;
+      xml += `      </to_account>\n`;
+      xml += `    </t_to>\n`;
+      xml += `  </transaction>\n`;
+    });
+
+    xml += `</report>`;
+    
+    const a=document.createElement("a");
+    a.download=`ringtrace_goaml_str_${Date.now()}.xml`;
+    a.href=URL.createObjectURL(new Blob([xml],{type:"application/xml"}));
+    a.click();
+    setOpen(false);
+  };
+  
   const startCaseExport=()=>{setCaseModal({mode:"export"});setCaseError("");setOpen(false);};
   const handleCaseExport=async pw=>{try{const payload={rt:"1.0",exported:new Date().toISOString(),txs:gd.txs,pats_meta:{cycles:[...pats.cycles],hubs:[...pats.hubs],velocityNodes:[...pats.velocityNodes],velocityPairs:pats.velocityPairs,collusionNodes:[...(pats.collusionNodes||[])],passthroughNodes:[...(pats.passthroughNodes||[])],scatterNodes:[...(pats.scatterNodes||[])]},minAmount,trustedEntities:[...trustedEntities],fileHash,history,investigator};const envelope=await encryptCase(payload,pw);const a=document.createElement("a");a.download=`ringtrace_case_${Date.now()}.rtcase`;a.href=URL.createObjectURL(new Blob([envelope],{type:"application/octet-stream"}));a.click();setCaseModal(null);setCaseError("");}catch(e){setCaseError("Encryption failed: "+e.message);}};
   
@@ -1479,6 +1558,13 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
             <span>
               <div className="rt-export-title">Police Report</div>
               <div className="rt-export-sub">Print window → Save as PDF</div>
+            </span>
+          </button>
+          <button className="rt-export-item" onClick={exportGoAML}>
+            <span className="rt-export-dot" style={{borderColor:"#00d4ff",background:"rgba(0,212,255,0.2)"}} />
+            <span>
+              <div className="rt-export-title" style={{color:"#00d4ff"}}>goAML XML (STR)</div>
+              <div className="rt-export-sub">Export to FRC Portal schema</div>
             </span>
           </button>
           <div className="rt-export-sep" />
