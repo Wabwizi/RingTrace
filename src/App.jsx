@@ -1318,13 +1318,16 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
     const a=document.createElement("a");a.download=`ringtrace_flagged_${Date.now()}.csv`;a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));a.click();setOpen(false);
   };
   
-  const exportGoAML=()=>{
+  const exportGoAML=(exportAll=false)=>{
     if(!gd||!pats)return;
     const allFlagged = allFlaggedSet(pats);
-    const fl=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
+    const fl=exportAll ? gd.txs : gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
     
     const rentity_id = investigator?.caseId ? escXml(investigator.caseId) : "RINGTRACE-01";
     const sub_date = new Date().toISOString().slice(0,19);
+    
+    // Pull top insight title if available
+    const topInsight = insights && insights.length > 0 && insights[0].title ? insights[0].title : "Automated suspicious transaction detection";
     
     let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
     xml += `<report>\n`;
@@ -1334,6 +1337,7 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
     xml += `  <entity_reference>RT-${Date.now()}</entity_reference>\n`;
     xml += `  <submission_date>${sub_date}</submission_date>\n`;
     xml += `  <currency_code_local>KES</currency_code_local>\n`;
+    xml += `  <reason>Primary Indicator: ${escXml(topInsight)}. RingTrace analysis isolated ${fl.length} transaction(s). Fingerprint: ${fileHash || "N/A"}</reason>\n`;
 
     fl.forEach((tx, i) => {
       const f = [];
@@ -1344,7 +1348,10 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
       if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005");
       if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003");
       
-      const reasonStr = `Flagged by RingTrace analysis. Codes: ${f.join(", ")}. Original Description: ${tx.meta?.rawDetails || ""}`;
+      let reasonStr = f.length > 0 ? `RingTrace Flags: ${f.join(", ")}.` : "Context Row (Not explicitly flagged).";
+      if(tx.meta?.rawDetails) reasonStr += ` Raw: ${tx.meta.rawDetails}`;
+      if(tx.meta?.originalSender && tx.meta.originalSender !== tx.sender) reasonStr += ` [UBO Resolved: Sender was ${tx.meta.originalSender}]`;
+      if(tx.meta?.originalReceiver && tx.meta.originalReceiver !== tx.receiver) reasonStr += ` [UBO Resolved: Receiver was ${tx.meta.originalReceiver}]`;
 
       xml += `  <transaction>\n`;
       xml += `    <transactionnumber>RT-TXN-${Date.now()}-${i}</transactionnumber>\n`;
@@ -1560,11 +1567,18 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
               <div className="rt-export-sub">Print window → Save as PDF</div>
             </span>
           </button>
-          <button className="rt-export-item" onClick={exportGoAML}>
+          <button className="rt-export-item" onClick={() => exportGoAML(false)}>
             <span className="rt-export-dot" style={{borderColor:"#00d4ff",background:"rgba(0,212,255,0.2)"}} />
             <span>
-              <div className="rt-export-title" style={{color:"#00d4ff"}}>goAML XML (STR)</div>
-              <div className="rt-export-sub">Export to FRC Portal schema</div>
+              <div className="rt-export-title" style={{color:"#00d4ff"}}>goAML XML (Flagged)</div>
+              <div className="rt-export-sub">STR subset to FRC Portal schema</div>
+            </span>
+          </button>
+          <button className="rt-export-item" onClick={() => exportGoAML(true)}>
+            <span className="rt-export-dot" style={{borderColor:"#00d4ff",background:"rgba(0,212,255,0.2)"}} />
+            <span>
+              <div className="rt-export-title" style={{color:"#00d4ff"}}>goAML XML (All Txns)</div>
+              <div className="rt-export-sub">Full dataset to FRC Portal schema</div>
             </span>
           </button>
           <div className="rt-export-sep" />
