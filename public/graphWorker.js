@@ -359,14 +359,18 @@ function detectPatterns(txs, nodes, edges, trustedEntities = new Set()) {
   nodes.forEach(n => degrees.set(n.id, 0));
   const undirAdj = new Map(nodes.map(n => [n.id, []]));
   
+  let m2 = 0; // NEW: Track valid edge mass for modularity math
+  
   edges.forEach(e => {
+    // 🛡️ THE FIX: Do not allow Trusted Entities to act as gravity wells
+    if (trustedEntities.has(e.source) || trustedEntities.has(e.target)) return;
+
     undirAdj.get(e.source).push(e.target);
     undirAdj.get(e.target).push(e.source);
     degrees.set(e.source, degrees.get(e.source) + 1);
     degrees.set(e.target, degrees.get(e.target) + 1);
+    m2 += 2;
   });
-  
-  const m2 = edges.length * 2;
   const comms = new Map();
   const commTot = new Map();
   
@@ -448,7 +452,12 @@ function detectPatterns(txs, nodes, edges, trustedEntities = new Set()) {
       const possibleEdges = (comm.size * (comm.size - 1)) / 2;
       const density = Math.min(1.0, internalEdges / possibleEdges);
       
-      if (density >= ENGINE_CONFIG.RT007_COMM_MIN_DENSITY) {
+      // A pure star graph (like a merchant and its customers) has exactly (N - 1) edges.
+      // A true mule ring is a mesh, meaning it has redundant intersecting edges.
+      // We enforce that the community must be more connected than a simple tree.
+      const isMesh = internalEdges >= comm.size * 1.25;
+      
+      if (density >= ENGINE_CONFIG.RT007_COMM_MIN_DENSITY && isMesh) {
         denseCommunities.push({
           nodes: [...comm],
           size: comm.size,
