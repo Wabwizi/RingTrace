@@ -304,15 +304,42 @@ function detectPatterns(txs, nodes, edges, trustedEntities = new Set()) {
   const passthroughNodes = new Set();
   const PT_MIN_VOL = ENGINE_CONFIG.RT005_PT_MIN_VOL;
   const PT_WINDOW_MS = ENGINE_CONFIG.RT005_PT_WINDOW_MS;
+  const TRUSTED_EXEMPTION_RATIO = 0.80; // 80% of flow must involve trusted entities to be exempted
+
+  const trustedInMap = new Map();
+  const trustedOutMap = new Map();
+  edges.forEach(e => {
+    if (trustedEntities.has(e.source)) {
+      trustedInMap.set(e.target, (trustedInMap.get(e.target) || 0) + e.amount);
+    }
+    if (trustedEntities.has(e.target)) {
+      trustedOutMap.set(e.source, (trustedOutMap.get(e.source) || 0) + e.amount);
+    }
+  });
+
   nodes.forEach(n => {
     if (trustedEntities.has(n.id)) return;
+    
     const inV = n.totalIn || 0, outV = n.totalOut || 0;
     if (inV < PT_MIN_VOL || outV < PT_MIN_VOL) return;
+    
     const ratio = Math.min(inV, outV) / Math.max(inV, outV);
     if (ratio <= ENGINE_CONFIG.RT005_PT_RATIO) return;
+    
     if (n.firstCreditTime != null && n.lastDebitTime != null) {
       if (n.lastDebitTime - n.firstCreditTime > PT_WINDOW_MS) return;
     }
+    
+    // ── NEW: The Salary & Living Expense Exemption ──
+    const trustedIn = trustedInMap.get(n.id) || 0;
+    const trustedOut = trustedOutMap.get(n.id) || 0;
+    
+    if (inV > 0 && outV > 0) {
+      if ((trustedIn / inV >= TRUSTED_EXEMPTION_RATIO) && (trustedOut / outV >= TRUSTED_EXEMPTION_RATIO)) {
+        return; // Exempted
+      }
+    }
+
     passthroughNodes.add(n.id);
   });
 
