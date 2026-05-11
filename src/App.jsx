@@ -1,8 +1,5 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, Fragment } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, Fragment } from "react";
 import * as d3 from "d3";
-// DOMPurify intentionally retained for any future HTML-context sanitization.
-// It is NOT used on CSV input (see cleanRaw) — that was a v3 bug fixed in v4.
-import DOMPurify from "dompurify";
 
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -58,8 +55,51 @@ const GLOBAL_CSS = `
 // MODULE: data_normalizer  v2 — 1.0 enterprise edition
 // ═══════════════════════════════════════════════════════════════════════════════
 
-function stableEntityHash(raw){
-  const cleaned=raw.toUpperCase()
+function sha256HexSync(input){
+  const utf8=[];
+  for(let i=0;i<input.length;i++){
+    let c=input.charCodeAt(i);
+    if(c<0x80)utf8.push(c);
+    else if(c<0x800)utf8.push(0xc0|(c>>6),0x80|(c&0x3f));
+    else if(c>=0xd800&&c<0xe000){
+      i++;
+      c=0x10000+(((c&0x3ff)<<10)|(input.charCodeAt(i)&0x3ff));
+      utf8.push(0xf0|(c>>18),0x80|((c>>12)&0x3f),0x80|((c>>6)&0x3f),0x80|(c&0x3f));
+    }else utf8.push(0xe0|(c>>12),0x80|((c>>6)&0x3f),0x80|(c&0x3f));
+  }
+  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen=utf8.length*8;
+  utf8.push(0x80);
+  while((utf8.length%64)!==56)utf8.push(0);
+  const hi=Math.floor(bitLen/0x100000000),lo=bitLen>>>0;
+  utf8.push((hi>>>24)&255,(hi>>>16)&255,(hi>>>8)&255,hi&255,(lo>>>24)&255,(lo>>>16)&255,(lo>>>8)&255,lo&255);
+  const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+  for(let i=0;i<utf8.length;i+=64){
+    const w=new Array(64);
+    for(let j=0;j<16;j++)w[j]=((utf8[i+4*j]<<24)|(utf8[i+4*j+1]<<16)|(utf8[i+4*j+2]<<8)|utf8[i+4*j+3])>>>0;
+    for(let j=16;j<64;j++){
+      const s0=(rotr(w[j-15],7)^rotr(w[j-15],18)^(w[j-15]>>>3))>>>0;
+      const s1=(rotr(w[j-2],17)^rotr(w[j-2],19)^(w[j-2]>>>10))>>>0;
+      w[j]=(w[j-16]+s0+w[j-7]+s1)>>>0;
+    }
+    let [a,b,c,d,e,f,g,h]=H;
+    for(let j=0;j<64;j++){
+      const S1=(rotr(e,6)^rotr(e,11)^rotr(e,25))>>>0;
+      const ch=((e&f)^((~e)&g))>>>0;
+      const t1=(h+S1+ch+K[j]+w[j])>>>0;
+      const S0=(rotr(a,2)^rotr(a,13)^rotr(a,22))>>>0;
+      const maj=((a&b)^(a&c)^(b&c))>>>0;
+      const t2=(S0+maj)>>>0;
+      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+    }
+    H=[(H[0]+a)>>>0,(H[1]+b)>>>0,(H[2]+c)>>>0,(H[3]+d)>>>0,(H[4]+e)>>>0,(H[5]+f)>>>0,(H[6]+g)>>>0,(H[7]+h)>>>0];
+  }
+  return H.map(x=>x.toString(16).padStart(8,"0")).join("").toUpperCase();
+}
+
+function cleanedEntityKey(raw){
+  return String(raw||"").toUpperCase()
     .replace(/\b(LTD|LIMITED|PLC|CO\.?OP|SACCO|AGENCY|TRANSFER\s+TO|PAYMENT\s+TO|FROM)\b/g,"")
     .replace(/[^A-Z0-9]/g," ")
     .trim()
@@ -67,18 +107,17 @@ function stableEntityHash(raw){
     .filter(Boolean)
     .sort()
     .join("_");
-  // Two independent DJB2 hashes with different seeds → 12 hex chars
-  // ~281 trillion buckets vs the previous ~16 million.
-  // Collision probability for a 100K-entity dataset: < 1 in 2 billion. 
-  let h1=5381, h2=52711;
-  for(let i=0;i<cleaned.length;i++){
-    const c=cleaned.charCodeAt(i);
-    h1=((h1<<5)+h1+c)|0;
-    h2=((h2<<5)+h2+c)|0;
-  }
-  const p1=Math.abs(h1).toString(16).toUpperCase().padStart(6,"0").slice(0,6);
-  const p2=Math.abs(h2).toString(16).toUpperCase().padStart(6,"0").slice(0,6);
-  return p1+p2;
+}
+
+function stableEntityHash(raw){
+  return sha256HexSync(cleanedEntityKey(raw) || "UNKNOWN_ENTITY");
+}
+
+function hasTimestampTimeComponent(value){
+  if(value==null)return false;
+  const s=String(value).trim();
+  if(!s)return false;
+  return /(?:T|\s)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*$/.test(s);
 }
 
 function extractCounterparty(details){
@@ -129,11 +168,35 @@ const COL_ALIASES={
 };
 
 function detectCols(headers){
-  const lo=headers.map(h=>h.toLowerCase().trim());const map={};
+  const lo=headers.map(h=>h.toLowerCase().trim());
+  const map={};
+
+  // Forensic ingest rule: when both a plain `date` column and a precise
+  // `timestamp`/`date_time` column exist, ALWAYS prefer the precise timestamp.
+  // The old generic alias matcher saw `date` first and silently converted all
+  // transactions to midnight, which made reports look like date-only evidence
+  // and could pause or distort time-sensitive detectors.
+  const exactTimestampPriority=[
+    "timestamp","date/time","datetime","date_time","completion time",
+    "transaction timestamp","txn timestamp","created_at","time"
+  ];
+  let tsIdx=lo.findIndex(h=>exactTimestampPriority.includes(h));
+  if(tsIdx===-1){
+    tsIdx=lo.findIndex(h=>/(timestamp|date[_\s/-]*time|time[_\s/-]*stamp|completion\s*time)/i.test(h));
+  }
+  if(tsIdx!==-1)map.timestamp=tsIdx;
+
   for(const[f,a]of Object.entries(COL_ALIASES)){
+    if(f==="timestamp" && map.timestamp!==undefined)continue;
     let i=lo.findIndex(h=>a.includes(h));
     if(i===-1)i=lo.findIndex(h=>a.some(x=>h.includes(x)));
     if(i!==-1)map[f]=i;
+  }
+
+  // Last resort only: use plain date if no precise timestamp-like header exists.
+  if(map.timestamp===undefined){
+    const dateIdx=lo.findIndex(h=>["date","transaction date","txn date","posting date","value date","trans date","tran date"].includes(h));
+    if(dateIdx!==-1)map.timestamp=dateIdx;
   }
   return map;
 }
@@ -648,8 +711,37 @@ function normalizeCSV(raw,minAmount=0){
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE: Helper / Utility Fns
 // ═══════════════════════════════════════════════════════════════════════════════
+function isInvestigativeTrace(trace){
+  const sev = traceSeverityKey(trace);
+  if (["CLEAN","MONITORING","INFO"].includes(sev)) return false;
+  const rules = (trace?.triggeredRules || []).map(r => String(r).toLowerCase());
+  // Pure statistical watchlist items are not counted as flagged accounts.
+  if ((trace?.dominantRule || "").toUpperCase() === "STAT" && rules.length === 0) return false;
+  // LOW deterministic findings are still implicated accounts, but remain monitoring-level risk.
+  if (sev === "LOW") return rules.length > 0;
+  return true;
+}
+
+function deterministicSubjectSet(pats){
+  return new Set([
+    ...(pats?.cycles||[]), ...(pats?.hubs||[]), ...(pats?.velocityNodes||[]),
+    ...(pats?.collusionNodes||[]), ...(pats?.passthroughNodes||[]),
+    ...(pats?.scatterNodes||[]), ...(pats?.rt008Nodes||[]), ...(pats?.rt010Nodes||[]),
+    ...(pats?.edgeRiskNodes||[])
+  ]);
+}
+
 function allFlaggedSet(pats){
-  return new Set([...pats.cycles,...(pats.denseNodes||[]),...pats.hubs,...pats.velocityNodes,...(pats.collusionNodes||[]),...(pats.passthroughNodes||[]),...(pats.scatterNodes||[]),...(pats.rt008Nodes||[]),...(pats.zScoreEscalations||[])]);
+  // Final report accounting: deterministic rule participants are always flagged
+  // subjects, even if the trace map omits a terminal pair participant. Pure STAT
+  // nodes remain excluded unless they also carry deterministic rule evidence.
+  const s = deterministicSubjectSet(pats);
+  if (pats?.results) {
+    for (const [id, trace] of Object.entries(pats.results)) {
+      if (isInvestigativeTrace(trace)) s.add(id);
+    }
+  }
+  return s;
 }
 
 function computeSniperSet(nodes,edges,pats){
@@ -688,16 +780,94 @@ function validateFile(file,raw){
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE: insight_templates
 // ═══════════════════════════════════════════════════════════════════════════════
-const SEV={CRITICAL:{label:"CRITICAL",color:"#ef4444",order:0},HIGH:{label:"HIGH",color:"#f59e0b",order:1},COLLUSION:{label:"COLLUSION",color:"#a855f7",order:1},VERIFIED:{label:"VERIFIED",color:"#10b981",order:2},CLEAN:{label:"CLEAN",color:"#10b981",order:3}};
+const SEV={CRITICAL:{label:"CRITICAL",color:"#ef4444",order:0},HIGH:{label:"HIGH",color:"#f59e0b",order:1},COLLUSION:{label:"COLLUSION",color:"#a855f7",order:1},MEDIUM:{label:"MEDIUM",color:"#fcd34d",order:2},LOW:{label:"LOW",color:"#3b82f6",order:3},VERIFIED:{label:"VERIFIED",color:"#10b981",order:4},CLEAN:{label:"CLEAN",color:"#10b981",order:5},INFO:{label:"INFO",color:"#5b84b1",order:6}};
 function buildInsights(pats,nodes,edges,txs){
   const ins=[];
-  
+
+  // ── Build rule→nodes index once — O(N) total instead of O(N×K) per finding ──
+  const _ruleToTraces = {};
+  Object.values(pats.results || {}).forEach(t =>
+    (t.triggeredRules || []).forEach(r => {
+      const key = r.toLowerCase();
+      if (!_ruleToTraces[key]) _ruleToTraces[key] = [];
+      _ruleToTraces[key].push(t);
+    })
+  );
+  const getTraceTopNodes = (ruleKey, maxNodes = 3) =>
+    (_ruleToTraces[ruleKey.toLowerCase()] || [])
+      .sort((a, b) => b.certainty - a.certainty)
+      .slice(0, maxNodes)
+      .map(t => ({ id: t.nodeId, certainty: t.certainty, severity: t.severity }));
+
   const isEscalated = (nodeIds) => {
       const arr = Array.isArray(nodeIds) ? nodeIds : [...nodeIds];
       return arr.some(id => pats.zScoreEscalations?.has(id));
   };
 
-  if(pats.cycles.size>0){const sample=[...pats.cycles].slice(0,4).join(", ");const ce=edges.filter(e=>pats.cycles.has(e.source)&&pats.cycles.has(e.target));const escalated=isEscalated(pats.cycles);ins.push({code:"RT-001",severity:SEV.CRITICAL,title:escalated?"CRITICAL: Circular Ring + Statistical Extremes":"Circular Flow Ring Detected",detail:`${pats.cycles.size} account(s) form a closed money loop across ${ce.length} transaction(s). ${escalated?"These accounts also exhibit extreme statistical deviation (Z > 3.5), suggesting a sophisticated layering operation.":"Multi-hop layering to obscure source of funds."} Implicated: ${sample}${pats.cycles.size>4?"…":""}.`,recommendation:"File STR with CBK FRC immediately.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold",actions:["File STR with CBK FRC","PEP/sanctions list cross-check","Request 12-month transaction history","Beneficial ownership investigation"]});}
+
+  const ruleEdgeIndices = (ruleCode) => {
+    const out = new Set();
+    const code = String(ruleCode || '').toUpperCase();
+    Object.values(pats.results || {}).forEach(tr => {
+      (tr.ruleAnalysis || []).forEach(ra => {
+        if (String(ra.rule || '').toUpperCase() === code) {
+          (ra.edgeIndices || []).forEach(i => { if (Number.isFinite(i)) out.add(i); });
+        }
+      });
+    });
+    if (code === 'RT003') (pats.velocityPairs || []).forEach(pair => (pair.edgeIndices || []).forEach(i => { if (Number.isFinite(i)) out.add(i); }));
+    if (code === 'RT008') (pats.rt008Pairs || []).forEach(pair => (pair.edgeIndices || []).forEach(i => { if (Number.isFinite(i)) out.add(i); }));
+    return out;
+  };
+
+  const hasIndependentHubEvidence = () => {
+    const cycleNodes = pats.cycles || new Set();
+    if (!pats.hubs || pats.hubs.size === 0) return false;
+    const rt002Edges = [...ruleEdgeIndices('RT002')].map(i => txs[i]).filter(Boolean);
+    if (!rt002Edges.length) return true;
+    return rt002Edges.some(tx => !(cycleNodes.has(tx.sender) && cycleNodes.has(tx.receiver)));
+  };
+
+  const deriveRt005EvidenceSummary = () => {
+    const candidates = [];
+    Object.values(pats.results || {}).forEach(tr => {
+      const nodeId = tr.nodeId;
+      const analysis = (tr.ruleAnalysis || []).find(ra => String(ra.rule || '').toUpperCase() === 'RT005');
+      if (!analysis) return;
+      const evidence = (analysis.edgeIndices || []).map(i => ({ tx: txs[i], i })).filter(x => x.tx);
+      const inAmt = evidence.filter(x => x.tx.receiver === nodeId).reduce((sum, x) => sum + Number(x.tx.amount || 0), 0);
+      const outAmt = evidence.filter(x => x.tx.sender === nodeId).reduce((sum, x) => sum + Number(x.tx.amount || 0), 0);
+      if (inAmt <= 0 || outAmt <= 0) return;
+      const preservation = Math.min(inAmt, outAmt) / Math.max(inAmt, outAmt);
+      if (preservation < 0.95) return;
+      candidates.push({ nodeId, inAmt, outAmt, preservation, amount: Math.min(inAmt, outAmt), edgeCount: evidence.length });
+    });
+    return candidates.sort((a,b) => b.amount - a.amount || b.preservation - a.preservation)[0] || null;
+  };
+
+  if(pats.cycles.size>0){
+    const sample   = [...pats.cycles].slice(0,4).join(", ");
+    const ce       = edges.filter(e=>pats.cycles.has(e.source)&&pats.cycles.has(e.target));
+    const escalated= isEscalated(pats.cycles);
+    // Use cycleInstances for ring-level specificity when available (v6.1+)
+    const instances = pats.cycleInstances || [];
+    const ringCount = instances.length || 1;
+    const ringSummary = instances.length > 0
+      ? instances.slice(0,3).map(c=>`${c.hopCount}-hop ring (${Math.round((c.conf||0)*100)}% confidence)`).join(', ')
+      : null;
+    const ringPrefix = ringCount > 1 ? `${ringCount} distinct rings detected. ` : '';
+    const ringDetail = ringSummary ? `Rings: ${ringSummary}. ` : '';
+    ins.push({
+      code:"RT-001",
+      severity:SEV.CRITICAL,
+      title:escalated?"CRITICAL: Circular Ring + Statistical Extremes":"Circular Flow Ring Detected",
+      detail:`${pats.cycles.size} account(s) form material closed-flow loop evidence across ${ce.length} transaction(s). ${ringPrefix}${ringDetail}${escalated?"These accounts also exhibit extreme statistical deviation (Z > 3.5σ), increasing review priority.":"Closed flow is a structural indicator that requires analyst corroboration before any conclusion of laundering."} Implicated: ${sample}${pats.cycles.size>4?"…":""}.`,
+      recommendation:"Prepare analyst-reviewed STR package if corroborated by KYC/source-of-funds review.",
+      regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold",
+      actions:["Prepare analyst-reviewed STR package if corroborated","PEP/sanctions list cross-check","Request 12-month transaction history","Beneficial ownership investigation"],
+      traceNodes: getTraceTopNodes('rt001')
+    });
+  }
   
   if (pats.rt008Pairs && pats.rt008Pairs.length > 0) {
       const top = [...pats.rt008Pairs].sort((a,b) => b.volume - a.volume)[0];
@@ -706,31 +876,51 @@ function buildInsights(pats,nodes,edges,txs){
           code: "RT-008",
           severity: escalated ? SEV.CRITICAL : SEV.HIGH,
           title: escalated ? "CRITICAL: Aggregate Structuring + Outlier Volume" : "Sub-Threshold Aggregate Structuring",
-          detail: `Account pair ${top.from} and ${top.to} moved KES ${(top.volume/1000).toFixed(0)}K across ${top.count} transactions within a 30-day window, deliberately bracketing the KES 1,000,000 CTR threshold to avoid detection.`,
-          recommendation: "Aggregate historical transfers and file STR for intentional threshold evasion.",
+          detail: `Account pair ${top.from} and ${top.to} moved ${formatKES(top.volume)} across ${top.count} transactions within a 30-day window with amounts close to the KES 1,000,000 CTR threshold. This is a threshold-avoidance indicator requiring transaction-purpose review.`,
+          recommendation: "Aggregate historical transfers and review for possible threshold evasion before STR submission.",
           regulatory: "POCAMLA 2009 S.44 (Structuring)",
           actions: ["Aggregate totals for FRC reporting", "Review 90-day history"]
       });
   }
 
-  if(pats.scatterNodes&&pats.scatterNodes.size>0){const sample=[...pats.scatterNodes].slice(0,3).join(", ");const top=nodes.filter(n=>pats.scatterNodes.has(n.id)).sort((a,b)=>(b.maxSingleInflow||0)-(a.maxSingleInflow||0))[0];const td=top?` Top scatter (${top.id}): KES ${((top.maxSingleInflow||0)/1000).toFixed(0)}K lump → ${top.outDistinct} endpoints.`:"";const escalated=isEscalated(pats.scatterNodes);ins.push({code:"RT-006",severity:SEV.CRITICAL,title:escalated?"CRITICAL: ATO Scatter + Statistical Extremes":"ATO Scatter Detected — Lump-Sum Dispersion",detail:`${pats.scatterNodes.size} account(s) received a lump-sum inflow ≥ KES 500K and immediately scattered ≥ 90% of it across 20+ distinct endpoints.${td} Signature of Account Takeover (ATO) or digital loan heist. Accounts: ${sample}${pats.scatterNodes.size>3?"…":""}.`,recommendation:"Freeze affected accounts immediately and file STR with CBK FRC.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold; Cybercrime Act 2018",actions:["Freeze source account immediately","Notify CBK FRC and DCI Cybercrime Unit","Alert recipient PSPs to halt downstream withdrawals","File STR — ATO grounds","Preserve transaction logs for forensic chain of custody"]});}
-  if(pats.collusionNodes&&pats.collusionNodes.size>0){const sample=[...pats.collusionNodes].slice(0,4).join(", ");const escalated=isEscalated(pats.collusionNodes);ins.push({code:"RT-004",severity:escalated?SEV.CRITICAL:SEV.COLLUSION,title:escalated?"CRITICAL: Agent Collusion + Outlier Volume":"Agent Collusion Risk — SACCO Pattern",detail:`${pats.collusionNodes.size} account(s) show rogue loan officer / M-Pesa agent collusion: a hub fed by high-confidence smurfs (uniform amounts OR >KES 100K burst volume). Accounts: ${sample}${pats.collusionNodes.size>4?"…":""}.`,recommendation:"Cross-reference hub accounts against SACCO staff and registered M-Pesa agents.",regulatory:"SACCO Societies Act 2008 S.71; POCAMLA 2009 S.44; CBK FRC STR",actions:["Cross-reference against SACCO staff register","Check M-Pesa agent registration","Reconcile with loan default records","File STR — agent collusion grounds"]});}
-  if(pats.denseCommunities&&pats.denseCommunities.length>0){const totalNodes=pats.denseNodes?pats.denseNodes.size:pats.denseCommunities.reduce((s,c)=>s+(c.nodes?c.nodes.length:c.length),0);const top=pats.denseCommunities[0];const dd=top&&top.densityScore?` The most critical cluster exhibits an extremely high internal edge density of ${top.densityScore}%.`:"";const overlapNodes=pats.denseNodes?[...pats.denseNodes].filter(n=>pats.cycles.has(n)):[];const isCritical=overlapNodes.length>0||isEscalated(pats.denseNodes);const sev=isCritical?SEV.CRITICAL:SEV.HIGH;const title=isCritical?"CRITICAL: Intersecting Anomalies (Community + Ring)":"Dense Transaction Community Detected";const od=isCritical?` CRITICAL OVERLAP: Accounts in this community are also actively participating in closed circular layering rings or show massive statistical deviation. This intersecting topology virtually guarantees coordinated structuring.`:" This pattern is frequently seen in coordinated mule networks and layering operations even when perfect cycles are not present.";ins.push({code:"RT-007",severity:sev,title:title,detail:`${pats.denseCommunities.length} communit${pats.denseCommunities.length>1?"ies":"y"} (${totalNodes} accounts total) form densely connected clusters identified via structural Modularity Optimization (Louvain).${dd}${od}`,recommendation:isCritical?"Freeze intersecting accounts instantly and file immediate FRC STR.":"Perform beneficial ownership investigation on all members. Check for common device fingerprints or IP ranges.",regulatory:"POCAMLA 2009 S.44",actions:["Full UBO mapping",isCritical?"Freeze overlapping accounts immediately":"Consider account freezes","Device & IP correlation","Cross-check with known mule lists"]});}
-  if(pats.hubs.size>0){const top=[...nodes].filter(n=>pats.hubs.has(n.id)).sort((a,b)=>b.totalVolIn-a.totalVolIn)[0];const vd=top&&top.totalVolIn>0?` Top hub (${top.id}) aggregated KES ${(top.totalVolIn/1000).toFixed(0)}K from ${top.inDeg} source(s).`:"";const sample=[...pats.hubs].slice(0,3).join(", ");const escalated=isEscalated(pats.hubs);ins.push({code:"RT-002",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:escalated?"CRITICAL: Aggregator Hub + Outlier Volume":"Aggregator Hub / Mule Account",detail:`${pats.hubs.size} unverified account(s) collect from many unrelated sources then push into single large outflows.${vd} Hub(s): ${sample}.`,recommendation:"Verify source of funds and CBK PSP licensing.",regulatory:"POCAMLA 2009 S.45; CBK/PG/15 (CDD); PSP licensing",actions:["Source-of-funds documentation","Verify CBK PSP licensing","Aggregate volume — assess CTR obligation"]});}
-  if(pats.passthroughNodes&&pats.passthroughNodes.size>0){const sample=[...pats.passthroughNodes].slice(0,4).join(", ");const top=nodes.filter(n=>pats.passthroughNodes.has(n.id)).sort((a,b)=>Math.min(b.totalIn||0,b.totalOut||0)-Math.min(a.totalIn||0,a.totalOut||0))[0];const td=top?` Top conduit (${top.id}): KES ${((top.totalIn||0)/1000).toFixed(0)}K in → KES ${((top.totalOut||0)/1000).toFixed(0)}K out within 24h.`:"";const escalated=isEscalated(pats.passthroughNodes);ins.push({code:"RT-005",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:escalated?"CRITICAL: Rapid Pass-Through + Extreme Variance":"Rapid Pass-Through — Stepping-Stone Account",detail:`${pats.passthroughNodes.size} account(s) act as pure conduits: in/out flow ratio > 95% within a 24-hour window.${td} Pattern is consistent with layering hops used to distance funds from source. Accounts: ${sample}${pats.passthroughNodes.size>4?"…":""}.`,recommendation:"Trace the downstream destination — the final non-conduit endpoint is the layered beneficiary.",regulatory:"POCAMLA 2009 S.44 (Layering); CBK FRC STR",actions:["Trace funds to terminal beneficiary","Source-of-funds documentation on conduit holder","File STR — layering grounds","Cross-reference conduit ownership against KYC records"]});}
-  if(pats.velocityPairs.length>0){const top=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];const uni=pats.velocityPairs.filter(p=>p.isUniform).length;const tot=pats.velocityPairs.reduce((s,p)=>s+p.amounts.reduce((a,b)=>a+b,0),0);const escalated=isEscalated(pats.velocityPairs.map(p=>[p.from,p.to]).flat());ins.push({code:"RT-003",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:escalated?"CRITICAL: Velocity Structuring + Statistical Outlier":"Velocity Structuring Detected",detail:`${pats.velocityPairs.length} pair(s) burst ${top.count}+ transfers in ${Math.round(top.timeSpanMs/60000)} min. ${uni>0?`${uni} pair(s) used near-identical amounts. `:""}Combined: KES ${(tot/1000).toFixed(0)}K.`,recommendation:"Aggregate burst totals. Any pair ≥ KES 1,000,000 triggers mandatory CTR filing.",regulatory:"POCAMLA 2009 S.44 (Structuring); CBK FRC CTR — KES 1,000,000 threshold",actions:["Aggregate burst totals for CTR","Check sender for multiple registrations","Review 90-day history","File STR if structuring intent evident"]});}
+  if(pats.scatterNodes&&pats.scatterNodes.size>0){const sample=[...pats.scatterNodes].slice(0,3).join(", ");const top=nodes.filter(n=>pats.scatterNodes.has(n.id)).sort((a,b)=>(b.maxSingleInflow||0)-(a.maxSingleInflow||0))[0];const td=top?` Top scatter (${top.id}): ${formatKES(top.maxSingleInflow||0)} lump → ${top.outDistinct} endpoints.`:"";const escalated=isEscalated(pats.scatterNodes);ins.push({code:"RT-006",severity:SEV.CRITICAL,title:escalated?"CRITICAL: ATO Scatter + Statistical Extremes":"ATO Scatter Detected — Lump-Sum Dispersion",detail:`${pats.scatterNodes.size} account(s) received a lump-sum inflow ≥ KES 500K and rapidly dispersed ≥ 90% of it across 20+ distinct endpoints.${td} Pattern is consistent with possible Account Takeover (ATO), digital-loan fraud, or urgent bulk-disbursement misuse. Accounts: ${sample}${pats.scatterNodes.size>3?"…":""}.`,recommendation:"Escalate for analyst review; consider temporary holds and STR preparation if corroborated.",regulatory:"POCAMLA 2009 S.44; CBK FRC STR — no minimum threshold; Cybercrime Act 2018",actions:["Review source account for temporary hold","Notify CBK FRC and DCI Cybercrime Unit","Alert recipient PSPs to halt downstream withdrawals","Prepare STR draft if ATO indicators are corroborated","Preserve transaction logs for forensic chain of custody"]});}
+  if(pats.collusionNodes&&pats.collusionNodes.size>0){const sample=[...pats.collusionNodes].slice(0,4).join(", ");const escalated=isEscalated(pats.collusionNodes);ins.push({code:"RT-004",severity:escalated?SEV.CRITICAL:SEV.COLLUSION,title:escalated?"CRITICAL: Agent Collusion + Outlier Volume":"Agent Collusion Risk — SACCO Pattern",detail:`${pats.collusionNodes.size} account(s) show possible agent/SACCO collusion: a hub fed by velocity-flagged senders (uniform amounts OR >KES 100K burst volume). Accounts: ${sample}${pats.collusionNodes.size>4?"…":""}.`,recommendation:"Cross-reference hub accounts against SACCO staff and registered M-Pesa agents.",regulatory:"SACCO Societies Act 2008 S.71; POCAMLA 2009 S.44; CBK FRC STR",actions:["Cross-reference against SACCO staff register","Check M-Pesa agent registration","Reconcile with loan default records","Prepare STR draft if collusion indicators are corroborated"]});}
+  if(pats.denseCommunities&&pats.denseCommunities.length>0){const observedMembers=pats.denseCommunities.reduce((s,c)=>s+(c.nodes?c.nodes.length:c.length||0),0);const flaggedCommunityNodes=pats.denseNodes?pats.denseNodes.size:0;if(flaggedCommunityNodes>0){const top=pats.denseCommunities[0];const dd=top&&top.densityScore?` Highest observed internal density: ${top.densityScore}%.`:"";const od=` ${pats.denseCommunities.length} dense communities were observed (${observedMembers} total members), but only ${flaggedCommunityNodes} account(s) are counted because they also carry independent rule evidence.`;ins.push({code:"RT-007",severity:SEV.INFO,title:"Dense Community Context — Corroborated Members Only",detail:`${od}${dd} Community topology is context only, not standalone proof, to avoid mass-flagging random dense peer networks.`,recommendation:"Use this community view for analyst triage only; do not escalate or freeze community-only nodes without independent transaction evidence.",regulatory:"POCAMLA 2009 S.44 — contextual network review",actions:["Review corroborated community members","Map beneficial ownership for overlapping nodes","Check device & IP correlation","Do not freeze community-only nodes without independent evidence"]});}}
+  if(pats.hubs.size>0 && hasIndependentHubEvidence()){
+    const top=[...nodes].filter(n=>pats.hubs.has(n.id)).sort((a,b)=>b.totalVolIn-a.totalVolIn)[0];
+    const vd=top&&top.totalVolIn>0?` Top hub (${top.id}) aggregated ${formatKES(top.totalVolIn)} from ${(top.inDistinct ?? top.inDeg)} distinct source(s).`:"";
+    const sample=[...pats.hubs].slice(0,3).join(", ");
+    const escalated=isEscalated(pats.hubs);
+    
+    // classifyHubSeverity logic
+    let hasAgent = false, hasMerchant = false;
+    if (top) {
+      const traceProfile = pats.results?.[top.id]?.behavioralProfile;
+      const arch = pats.profiles?.get?.(top.id)?.archetype || traceProfile?.archetype;
+      if (arch === 'mobile_agent') hasAgent = true;
+      if (arch === 'merchant_collector') hasMerchant = true;
+    }
+    const hubTitle = escalated ? "CRITICAL: Aggregator Hub + Outlier Volume" : hasAgent ? "Unlicensed Mobile Agent / Aggregator Hub" : hasMerchant ? "Unregistered Merchant / Collector Hub" : "Aggregator Hub / Mule Account";
+    
+    ins.push({code:"RT-002",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:hubTitle,detail:`${pats.hubs.size} unverified account(s) collect from distinct sources and show abnormal concentration/outflow behavior.${vd} Hub(s): ${sample}. Direct proof rows are capped to the most probative inbound/outbound transactions.`,recommendation:"Verify source of funds and CBK PSP licensing.",regulatory:"POCAMLA 2009 S.45; CBK/PG/15 (CDD); PSP licensing",actions:["Source-of-funds documentation","Verify CBK PSP licensing","Aggregate volume — assess CTR obligation"]});
+  }
+  if(pats.passthroughNodes&&pats.passthroughNodes.size>0){const rt005Summary=deriveRt005EvidenceSummary();if(rt005Summary){const sample=[...pats.passthroughNodes].slice(0,4).join(", ");const td=` Top conduit (${rt005Summary.nodeId}): ${formatKES(rt005Summary.inAmt)} in → ${formatKES(rt005Summary.outAmt)} out within the detector window (${Math.round(rt005Summary.preservation*100)}% preservation).`;const escalated=isEscalated(pats.passthroughNodes);ins.push({code:"RT-005",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:escalated?"CRITICAL: Rapid Pass-Through + Extreme Variance":"Rapid Pass-Through — Stepping-Stone Account",detail:`${pats.passthroughNodes.size} account(s) act as pure conduits with validated ≥95% same-money preservation.${td} Pattern is consistent with layering hops used to distance funds from source. Accounts: ${sample}${pats.passthroughNodes.size>4?"…":""}.`,recommendation:"Trace the downstream destination — the final non-conduit endpoint is the layered beneficiary.",regulatory:"POCAMLA 2009 S.44 (Layering); CBK FRC STR",actions:["Trace funds to terminal beneficiary","Source-of-funds documentation on conduit holder","Prepare STR draft if layering indicators are corroborated","Cross-reference conduit ownership against KYC records"]});}}
+  if(pats.velocityPairs.length>0){const top=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];const uni=pats.velocityPairs.filter(p=>p.isUniform).length;const tot=pats.velocityPairs.reduce((s,p)=>s+p.amounts.reduce((a,b)=>a+b,0),0);const escalated=isEscalated(pats.velocityPairs.map(p=>[p.from,p.to]).flat());ins.push({code:"RT-003",severity:escalated?SEV.CRITICAL:SEV.HIGH,title:escalated?"CRITICAL: Velocity Structuring + Statistical Outlier":"Velocity Structuring Detected",detail:`${pats.velocityPairs.length} pair(s) burst ${top.count}+ transfers in ${Math.round(top.timeSpanMs/60000)} min. ${uni>0?`${uni} pair(s) used near-identical amounts. `:""}Combined: ${formatKES(tot)}.`,recommendation:"Aggregate burst totals. Any pair ≥ KES 1,000,000 triggers mandatory CTR filing.",regulatory:"POCAMLA 2009 S.44 (Structuring); CBK FRC CTR — KES 1,000,000 threshold",actions:["Aggregate burst totals for CTR","Check sender for multiple registrations","Review 90-day history","Prepare STR draft if threshold-avoidance indicators are corroborated"]});}
   if(pats.verifiedHubs&&pats.verifiedHubs.size>0){const sample=[...pats.verifiedHubs].slice(0,3).join(", ");ins.push({code:"VE-001",severity:SEV.VERIFIED,title:"Verified Corporate Entities Identified",detail:`${pats.verifiedHubs.size} high-volume hub account(s) were matched against your Trusted Entity Registry and exempted from RT-002 scoring. These entities appear to be legitimate institutions. Entity IDs: ${sample}${pats.verifiedHubs.size>3?"…":""}.`,recommendation:"Confirm the Paybill/Till numbers in the registry match official CBK or Safaricom registration records.",regulatory:"CBK PSP Licensing; POCAMLA 2009 S.3 (Know Your Customer)",actions:["Confirm registry entries against official CBK records","Retain registry log as audit documentation"]});}
   
   if (pats.hasSufficientVariance) {
-      const pureAnomalies = [...(pats.zScoreAnomalies||[])].filter(id => 
+      const directEvidenceNodesForStat = directEvidenceNodeSetFromPats(pats, txs);
+      let pureAnomalies = [...(pats.zScoreAnomalies||[])].filter(id => 
+          !directEvidenceNodesForStat.has(id) &&
           !pats.cycles.has(id) && !(pats.rt008Nodes?.has(id)) && !pats.hubs.has(id) && !(pats.scatterNodes?.has(id)) && !(pats.collusionNodes?.has(id)) && !(pats.passthroughNodes?.has(id)) && !(pats.velocityNodes.has(id)) && !(pats.denseNodes?.has(id))
       );
       if (pureAnomalies.length > 0) {
+          if (pureAnomalies.length > 25) pureAnomalies = pureAnomalies.slice(0, 25);
           ins.push({
               code: "STAT-001",
               severity: {label:"LOW RISK", color:"#fcd34d", order:4},
-              title: "Statistical Outlier — No Rule Triggered",
-              detail: `${pureAnomalies.length} account(s) exhibit statistically extreme behavior for this dataset (Z > 3.0) but do not match a known deterministic fraud pattern. Manual review recommended. Accounts: ${pureAnomalies.slice(0,3).join(", ")}.`,
+              title: "Statistical Watchlist — No Deterministic Rule Triggered",
+              detail: `${pureAnomalies.length} account(s) are on the statistical watchlist for this dataset (Z > 3.0) and are not already part of deterministic direct evidence. Manual review recommended. Accounts: ${pureAnomalies.slice(0,3).join(", ")}.`,
               recommendation: "Review transaction narrative (M-Pesa details) for context.",
               regulatory: "Internal Risk Management (Non-Reportable)",
               actions: ["Manual review of high Z-score nodes"]
@@ -748,58 +938,68 @@ function buildInsights(pats,nodes,edges,txs){
       });
   }
 
+  // RT-010: Bridge / Coordinator Node (Betweenness Centrality)
+  if(pats.rt010Nodes?.size > 0){
+    const sample = [...pats.rt010Nodes].slice(0,4).join(", ");
+    const topNodes = getTraceTopNodes('rt010');
+    const topConf = topNodes[0] ? `${Math.round(topNodes[0].certainty*100)}%` : "";
+    ins.push({
+      code:"RT-010",
+      severity:SEV.HIGH,
+      title:"Bridge / Coordinator Node — Structural Relay",
+      detail:`${pats.rt010Nodes.size} account(s) rank in the top 2% of betweenness centrality — they act as critical structural bridges between otherwise disconnected transaction clusters.${topConf ? ` Top account confidence: ${topConf}.` : ""} This topology is characteristic of a coordinator or relay node in a multi-tier layering operation; the account may have low individual transaction volume yet control the flow between mule sub-networks. Accounts: ${sample}${pats.rt010Nodes.size>4?"…":""}.`,
+      recommendation:"Cross-reference against KYC records. Accounts with low declared income but high network centrality warrant enhanced due diligence.",
+      regulatory:"POCAMLA 2009 S.45 (Monitoring); CBK/PG/15 (Enhanced CDD)",
+      actions:["Enhanced KYC — source of funds documentation","Map all 1-hop and 2-hop neighbors","Cross-reference with known layering networks","Assess whether centrality is consistent with declared business purpose"],
+      traceNodes: topNodes
+    });
+  }
+
   if(!ins.length){ins.push({code:"RT-000",severity:SEV.CLEAN,title:"No Structural Anomalies Detected",detail:`No circular flows, unverified hubs, collusion patterns, or velocity bursts found across ${txs.length} transaction(s) and ${nodes.length} account(s). Network topology appears structurally normal.`,recommendation:"Manually review any single transaction ≥ KES 1,000,000 (CTR threshold).",regulatory:"CBK FRC CTR — KES 1,000,000 threshold",actions:["Review transactions ≥ KES 1,000,000","Confirm sanctions screening complete"]});}
   if(pats.hasPreciseTime===false&&!ins.some(i=>i.code==="RT-003")){
     ins.push({code:"RT-003-SKIP",severity:{label:"INFO",color:"#5b84b1",order:4},title:"Velocity Check Paused — Date-Only Data",detail:`This dataset contains date-level timestamps only (no hour/minute precision). The RT-003 Velocity Structuring detector has been automatically paused to prevent false positives from all transactions appearing at midnight. If your source system supports time-level exports, re-export with HH:MM:SS for full RT-003 coverage.`,recommendation:"Export transaction data with timestamp precision (HH:MM:SS) to enable velocity analysis.",regulatory:"POCAMLA 2009 S.44 (Structuring) — RT-003 applicable when time data is available",actions:["Re-export CSV with timestamp precision","Re-upload to enable RT-003 velocity detection"]});
   }
-  return ins.sort((a,b)=>a.severity.order-b.severity.order);
+  return ins.sort((a,b)=>(a.severity?.order??99)-(b.severity?.order??99));
 }
 
 function buildNodeReasons(nodeId, pats) {
   const reasons = [];
-  if (!pats) return reasons;
+  if (!pats || !pats.results) return reasons;
   
   if (pats.verifiedHubs?.has(nodeId)) {
-    reasons.push({ rule: "EXEMPT", confidence: 1.0, explanation: "Whitelisted trusted corporate entity. Exempted from RT-002." });
+    reasons.push({ rule: "EXEMPT", confidence: 1.0, explanation: "Whitelisted trusted corporate entity. Exempted from hub scoring." });
     return reasons; 
   }
 
-  const hasZ = (pats.zScoreAnomalies?.has(nodeId) || pats.zScoreEscalations?.has(nodeId));
-  const conf = hasZ ? 0.95 : 0.80; // Baseline confidence boosted by statistical backing
-  
-  if (pats.cycles?.has(nodeId)) {
-    reasons.push({ rule: "RT-001", confidence: conf, explanation: "Implicated in a time-forward circular flow of funds." });
+  const trace = pats.results[nodeId];
+  if (!trace) return reasons;
+
+  if (trace.suppressedAlerts && trace.suppressedAlerts.length > 0) {
+    trace.suppressedAlerts.forEach(sup => {
+      reasons.push({
+        rule: `SUPPRESSED: ${sup.rule.toUpperCase()}`,
+        confidence: -1, // Special value for suppressed
+        explanation: sup.reason
+      });
+    });
   }
-  if (pats.hubs?.has(nodeId)) {
-    reasons.push({ rule: "RT-002", confidence: conf, explanation: "Massive hub aggregator in 95th percentile of degree." });
-  }
-  if (pats.velocityNodes?.has(nodeId)) {
-    const vPair = (pats.velocityPairs||[]).find(p => p.from === nodeId || p.to === nodeId);
-    const expl = vPair ? `${vPair.count} rapid transfers over ${Math.round(vPair.timeSpanMs/60000)} min.` : "High-frequency velocity structuring.";
-    reasons.push({ rule: "RT-003", confidence: conf, explanation: expl });
-  }
-  if (pats.collusionNodes?.has(nodeId)) {
-    reasons.push({ rule: "RT-004", confidence: conf, explanation: "Agent collusion network detected via dense triadic closure." });
-  }
-  if (pats.passthroughNodes?.has(nodeId)) {
-    reasons.push({ rule: "RT-005", confidence: conf, explanation: "Rapid 1:1 pass-through account (money mule proxy)." });
-  }
-  if (pats.scatterNodes?.has(nodeId)) {
-    reasons.push({ rule: "RT-006", confidence: conf, explanation: "Lump-sum ATO scatter pattern (immediate fan-out)." });
-  }
-  if (pats.denseNodes?.has(nodeId)) {
-    reasons.push({ rule: "RT-007", confidence: conf, explanation: "Member of a dense, isolated transaction community." });
-  }
-  if (pats.rt008Nodes?.has(nodeId)) {
-    const rPair = (pats.rt008Pairs||[]).find(p => p.from === nodeId || p.to === nodeId);
-    const expl = rPair ? `Aggregate structuring of KES ${(rPair.volume/1000).toFixed(0)}K across ${rPair.count} txs.` : "30-day aggregate structuring evasion.";
-    reasons.push({ rule: "RT-008", confidence: conf, explanation: expl });
+
+  if (trace.ruleAnalysis) {
+    trace.ruleAnalysis.forEach(ra => {
+      reasons.push({
+        rule: ra.rule,
+        confidence: ra.adjustedScore,
+        explanation: ra.explanation
+      });
+    });
   }
   
-  if (pats.zScoreEscalations?.has(nodeId)) {
-    reasons.push({ rule: "STAT-E", confidence: 0.99, explanation: "Extreme statistical deviation (>3.5σ) from dataset mean." });
-  } else if (pats.zScoreAnomalies?.has(nodeId)) {
-    reasons.push({ rule: "STAT-A", confidence: 0.88, explanation: "Significant statistical anomaly (>3.0σ) in volume or degree." });
+  if (trace.corroborationScore > 0) {
+    reasons.push({
+      rule: "CORROBORATION",
+      confidence: trace.corroborationScore,
+      explanation: trace.corroborationExplanation || "Corroborated by independent overlapping fraud signatures."
+    });
   }
 
   return reasons.sort((a, b) => b.confidence - a.confidence);
@@ -885,34 +1085,48 @@ async function decryptCase(envelopeStr, password) {
 }
 
 async function generateRawHash(bufferOrString) {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("Secure context required for hash generation. Use HTTPS or localhost.");
+  }
   try {
     const data = typeof bufferOrString === "string" ? new TextEncoder().encode(bufferOrString) : bufferOrString;
     const buf = await crypto.subtle.digest("SHA-256", data);
-    const hex = Array.from(new Uint8Array(buf))
+    return Array.from(new Uint8Array(buf))
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("")
       .toUpperCase();
-    return hex;
-  } catch {
-    return Math.random().toString(16).slice(2, 14).toUpperCase().replace(/(.{6})/g, "$1-").slice(0, 13);
+  } catch (err) {
+    throw new Error(err?.message || "Secure context required for hash generation. Use HTTPS or localhost.");
   }
 }
 
 async function generateHashId(txs, pats, auditHash = "", investigatorId = "") {
   const allFlagged = [
-    ...pats.cycles,
+    ...(pats.cycles || []),
     ...(pats.denseNodes || []),
-    ...pats.hubs,
-    ...pats.velocityNodes,
+    ...(pats.hubs || []),
+    ...(pats.velocityNodes || []),
     ...(pats.collusionNodes || []),
     ...(pats.passthroughNodes || []),
     ...(pats.scatterNodes || []),
+    ...(pats.rt008Nodes || []),
+    ...(pats.temporalCascadeNodes || []),
+    ...(pats.rt010Nodes || []),
+    ...(pats.edgeRiskNodes || []),
   ];
+  const finalDirectEdgeIds = (() => {
+    try {
+      const ids = new Set();
+      (pats.traces || []).forEach(t => (t.ruleAnalysis || []).forEach(r => (r.edgeIndices || []).forEach(i => { if (Number.isFinite(i)) ids.add(i); })));
+      (pats.precisionFindings || []).forEach(f => (f.directEdgeIndices || []).forEach(i => { if (Number.isFinite(i)) ids.add(i); }));
+      return [...ids].sort((a,b)=>a-b).join(',');
+    } catch { return ''; }
+  })();
   const vol = txs.reduce((s, t) => s + (t.amount || 0), 0);
   const stamps = txs.map((t) => t.timestamp).filter(Boolean).sort();
   const engineVer = pats.ENGINE_VERSION || "UNKNOWN";
   const rulesetSha = pats.RULESET_SHA256 || "UNKNOWN";
-  const fp = `${txs.length}|${vol}|${stamps[0] || ""}|${[...new Set(allFlagged)].sort().join(",")}|${auditHash}|${investigatorId}|${engineVer}|${rulesetSha}`;
+  const fp = `${txs.length}|${vol}|${stamps[0] || ""}|${stamps[stamps.length - 1] || ""}|${[...new Set(allFlagged)].sort().join(",")}|direct:${finalDirectEdgeIds}|${auditHash}|${investigatorId}|${engineVer}|${rulesetSha}`;
   try {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fp));
     const hex = Array.from(new Uint8Array(buf))
@@ -921,10 +1135,41 @@ async function generateHashId(txs, pats, auditHash = "", investigatorId = "") {
       .toUpperCase()
       .slice(0, 16);
     return `${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 16)}`;
-  } catch {
-    return Math.random().toString(16).slice(2, 14).toUpperCase().replace(/(.{6})/g, "$1-").slice(0, 13);
+  } catch (err) {
+    throw new Error(err?.message || "Secure context required for case hash generation. Use HTTPS or localhost.");
   }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// COMPONENT: GraphErrorBoundary
+// Catches D3 render errors and malformed graph data without crashing the entire UI.
+// A D3 force simulation can throw on NaN coordinates, circular references, or
+// unexpected data shapes — without this boundary the whole app unmounts.
+// ═══════════════════════════════════════════════════════════════════════════════
+class GraphErrorBoundary extends React.Component {
+  constructor(props){ super(props); this.state={ hasError:false, error:null }; }
+  static getDerivedStateFromError(error){ return{ hasError:true, error }; }
+  componentDidCatch(error, info){ console.error("[RingTrace] Graph render error:", error, info); }
+  render(){
+    if(this.state.hasError){
+      return(
+        <div style={{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",height:"100%",gap:16,padding:24}}>
+          <div style={{fontSize:28,opacity:.4}}>⚠</div>
+          <div style={{fontSize:13,fontWeight:700,color:"#ef4444",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.08em"}}>GRAPH RENDER ERROR</div>
+          <div style={{fontSize:11,color:"var(--tx2)",maxWidth:340,textAlign:"center",lineHeight:1.6}}>
+            {this.state.error?.message || "An unexpected error occurred during graph rendering."}
+          </div>
+          <button
+            onClick={()=>this.setState({hasError:false,error:null})}
+            style={{padding:"7px 20px",background:"rgba(0,212,255,.1)",border:"1px solid rgba(0,212,255,.4)",borderRadius:5,color:"#00d4ff",fontSize:11,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.08em",fontWeight:700}}
+          >RETRY RENDER</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // VISUAL HELPERS 
@@ -951,35 +1196,333 @@ const SAMPLE_CSV=`timestamp,sender,receiver,amount,channel
 2024-01-15 14:00:00,ACC-5555,ACC-6666,2000,AIRTEL`;
 
 // Node Colors mapping
-const nR=(n,p)=>p.scatterNodes?.has(n.id)?24:p.verifiedHubs?.has(n.id)?20:p.collusionNodes?.has(n.id)?22:p.hubs.has(n.id)?19:p.cycles.has(n.id)?16:p.denseNodes?.has(n.id)?16:p.passthroughNodes?.has(n.id)?15:Math.max(8,Math.min(13,6+n.deg*2));
-const nF=(n,p)=>p.scatterNodes?.has(n.id)?"#7f1d1d":p.verifiedHubs?.has(n.id)?"#064e3b":p.collusionNodes?.has(n.id)?"#2e1065":p.hubs.has(n.id)?"#78350f":p.cycles.has(n.id)?"#7f1d1d":p.denseNodes?.has(n.id)?"#4c0519":p.passthroughNodes?.has(n.id)?"#78350f":p.velocityNodes.has(n.id)?"#0c4a6e":"#0f1f3d";
-const nS=(n,p)=>p.scatterNodes?.has(n.id)?"#ff4444":p.verifiedHubs?.has(n.id)?"#10b981":p.collusionNodes?.has(n.id)?"#a855f7":p.hubs.has(n.id)?"#f59e0b":p.cycles.has(n.id)?"#ef4444":p.denseNodes?.has(n.id)?"#be123c":p.passthroughNodes?.has(n.id)?"#fbbf24":p.velocityNodes.has(n.id)?"#06b6d4":"#1d4ed8";
-const nGlow=(n,p)=>p.scatterNodes?.has(n.id)||p.verifiedHubs?.has(n.id)||p.collusionNodes?.has(n.id)||p.cycles.has(n.id)||p.denseNodes?.has(n.id)||p.hubs.has(n.id)||p.passthroughNodes?.has(n.id);
+const nR=(n,p)=>p.scatterNodes?.has(n.id)?24:p.verifiedHubs?.has(n.id)?20:p.collusionNodes?.has(n.id)?22:p.hubs.has(n.id)?19:p.cycles.has(n.id)?16:p.denseNodes?.has(n.id)?16:p.passthroughNodes?.has(n.id)?15:p.rt010Nodes?.has(n.id)?14:Math.max(8,Math.min(13,6+n.deg*2));
+const nF=(n,p)=>p.scatterNodes?.has(n.id)?"#7f1d1d":p.verifiedHubs?.has(n.id)?"#064e3b":p.collusionNodes?.has(n.id)?"#2e1065":p.hubs.has(n.id)?"#78350f":p.cycles.has(n.id)?"#7f1d1d":p.denseNodes?.has(n.id)?"#4c0519":p.passthroughNodes?.has(n.id)?"#78350f":p.rt010Nodes?.has(n.id)?"#431407":p.velocityNodes.has(n.id)?"#0c4a6e":"#0f1f3d";
+const nS=(n,p)=>p.scatterNodes?.has(n.id)?"#ff4444":p.verifiedHubs?.has(n.id)?"#10b981":p.collusionNodes?.has(n.id)?"#a855f7":p.hubs.has(n.id)?"#f59e0b":p.cycles.has(n.id)?"#ef4444":p.denseNodes?.has(n.id)?"#be123c":p.passthroughNodes?.has(n.id)?"#fbbf24":p.rt010Nodes?.has(n.id)?"#fb923c":p.velocityNodes.has(n.id)?"#06b6d4":"#1d4ed8";
+const nGlow=(n,p)=>p.scatterNodes?.has(n.id)||p.verifiedHubs?.has(n.id)||p.collusionNodes?.has(n.id)||p.cycles.has(n.id)||p.denseNodes?.has(n.id)||p.hubs.has(n.id)||p.passthroughNodes?.has(n.id)||p.rt010Nodes?.has(n.id);
 
 /** Escape plain text interpolated into exported HTML templates. */
 function escapeReportHtml(v){
-  return String(v ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return escHtml(v);
+}
+
+function traceSeverityKey(trace){
+  const s = trace?.severity;
+  if (typeof s === "string") return s.toUpperCase();
+  if (s && typeof s.label === "string") return s.label.toUpperCase().replace(/ RISK| ALERT| NETWORK/g, "");
+  return "INFO";
+}
+
+function computeCaseRisk(p){
+  if (!p) return 0;
+  const traces = (p.traces || []).filter(isInvestigativeTrace);
+  const meaningful = traces.filter(t => {
+    const r = String(t.dominantRule || '').toUpperCase();
+    if (r === 'STAT' || r === 'STAT-001') return false;
+    return !String(t.severity || '').startsWith('MONITORING');
+  });
+  const sev = meaningful.map(t => String(t.severity || '').toUpperCase());
+  // Safety net: UI insights are generated from detector sets, so case risk must not
+  // contradict final report findings when the worker trace severity was capped earlier.
+  if ((p.scatterNodes?.size || 0) > 0) return 100;
+  if ((p.cycles?.size || 0) > 0) return 100;
+  if (sev.includes('CRITICAL')) return 100;
+  if (sev.includes('COLLUSION')) return 90;
+  if (sev.includes('HIGH')) return 75;
+  if ((p.passThroughNodes?.size || 0) > 0) return 75;
+  if ((p.velocityNodes?.size || 0) > 0) return 70;
+  if (sev.includes('MEDIUM')) return 60;
+  if (sev.includes('LOW')) return 40;
+  return 0;
 }
 
 function riskScore(p){
-  let s=0;
-  if(p?.scatterNodes?.size>0 || p?.cycles?.size>0 || p?.denseNodes?.size>0) {
-     s=80+Math.min(20,(p.scatterNodes?.size||0)+(p.cycles?.size||0)+(p.denseNodes?.size||0));
-  }
-  else if(p?.rt008Nodes?.size>0 || p?.passthroughNodes?.size>0 || p?.collusionNodes?.size>0 || p?.hubs?.size>=2) {
-     s=65+Math.min(14,(p.rt008Nodes?.size||0)+(p.passthroughNodes?.size||0)+(p.collusionNodes?.size||0));
-  }
-  else if(p?.zScoreEscalations?.size>0) { s=60; }
-  else if(p?.hubs?.size>0 || p?.velocityPairs?.length>0) { s=45; }
-  else if(p?.zScoreAnomalies?.size>0) { s=30; } // The base Z-score bump
-  return Math.min(s,100);
+  return computeCaseRisk(p);
 }
-function riskColor(s){return s>=70?"#ef4444":s>=50?"#a855f7":s>=30?"#f59e0b":"#10b981";}
-function riskLabel(s){return s>=70?"HIGH RISK":s>=50?"COLLUSION RISK":s>=30?"MEDIUM RISK":"CLEAN";}
+
+
+
+function directEvidenceNodeSetFromPats(pats, txs = []) {
+  const directIdx = new Set();
+  const addIdx = idx => { if (Number.isFinite(idx)) directIdx.add(idx); };
+  if (pats?.traces) {
+    pats.traces.forEach(tr => {
+      if (!isInvestigativeTrace(tr)) return;
+      (tr.ruleAnalysis || []).forEach(ra => {
+        const rule = String(ra.rule || tr.dominantRule || '').toUpperCase();
+        if (rule.includes('STAT')) return;
+        (ra.edgeIndices || []).forEach(addIdx);
+      });
+    });
+  }
+  (pats?.velocityPairs || []).forEach(pair => (pair.edgeIndices || []).forEach(addIdx));
+  (pats?.rt008Pairs || []).forEach(pair => (pair.edgeIndices || []).forEach(addIdx));
+  const nodes = new Set();
+  directIdx.forEach(i => {
+    const tx = txs[i];
+    if (!tx) return;
+    if (tx.sender) nodes.add(tx.sender);
+    if (tx.receiver) nodes.add(tx.receiver);
+  });
+  return nodes;
+}
+
+function buildReportEvidenceGraphDataUri(gd, pats, partitions) {
+  try {
+    const entries = partitions?.directEvidenceEntries || [];
+    if (!entries.length) return null;
+    const edgeRuleIndex = partitions?.edgeRuleIndex || new Map();
+    const subjectNodes = allFlaggedSet(pats);
+    const nodeStats = new Map();
+    const rawEdges = [];
+    const addNode = (id, kind, amount = 0) => {
+      if (!id) return;
+      const cur = nodeStats.get(id) || { id, degree: 0, amount: 0, rules: new Set(), subject: subjectNodes.has(id) };
+      cur.degree += 1;
+      cur.amount += Number(amount || 0);
+      if (kind) cur.rules.add(kind);
+      cur.subject = cur.subject || subjectNodes.has(id);
+      nodeStats.set(id, cur);
+    };
+    entries.forEach(({ tx, i }) => {
+      if (!tx) return;
+      const ruleSet = edgeRuleIndex.get(i) || new Set(['DIRECT']);
+      const rule = [...ruleSet][0] || 'DIRECT';
+      addNode(tx.sender, rule, tx.amount);
+      addNode(tx.receiver, rule, tx.amount);
+      rawEdges.push({ source: tx.sender, target: tx.receiver, amount: Number(tx.amount || 0), rule: String(rule).toUpperCase() });
+    });
+    if (!nodeStats.size) return null;
+
+    const MAX_NODES = 36;
+    const keep = new Set([...subjectNodes].filter(id => nodeStats.has(id)));
+    const nonSubjects = [...nodeStats.values()]
+      .filter(n => !keep.has(n.id))
+      .sort((a, b) => (b.degree - a.degree) || (b.amount - a.amount) || String(a.id).localeCompare(String(b.id)));
+    for (const n of nonSubjects) {
+      if (keep.size >= MAX_NODES) break;
+      keep.add(n.id);
+    }
+    const keptNodes = [...keep].filter(id => nodeStats.has(id));
+    const omitted = Math.max(0, nodeStats.size - keptNodes.length);
+    const keptEdges = rawEdges.filter(e => keep.has(e.source) && keep.has(e.target));
+
+    const adj = new Map();
+    keptNodes.forEach(id => adj.set(id, new Set()));
+    keptEdges.forEach(e => { adj.get(e.source)?.add(e.target); adj.get(e.target)?.add(e.source); });
+    const seen = new Set();
+    const comps = [];
+    keptNodes.forEach(id => {
+      if (seen.has(id)) return;
+      const q = [id], comp = [];
+      seen.add(id);
+      for (let qi = 0; qi < q.length; qi++) {
+        const cur = q[qi];
+        comp.push(cur);
+        (adj.get(cur) || []).forEach(n => { if (!seen.has(n)) { seen.add(n); q.push(n); } });
+      }
+      comps.push(comp);
+    });
+    comps.sort((a,b)=>b.length-a.length);
+
+    const W = 1120, H = 360;
+    const positions = new Map();
+    const cols = Math.min(3, Math.max(1, comps.length));
+    const rows = Math.ceil(comps.length / cols);
+    const cellW = W / cols;
+    const cellH = (H - 54) / Math.max(1, rows);
+    comps.forEach((comp, ci) => {
+      const cx = cellW * (ci % cols + 0.5);
+      const cy = 54 + cellH * (Math.floor(ci / cols) + 0.5);
+      const r = Math.min(cellW, cellH) * (comp.length <= 2 ? 0.18 : comp.length <= 6 ? 0.28 : 0.36);
+      if (comp.length === 1) {
+        positions.set(comp[0], { x: cx, y: cy });
+      } else if (comp.length === 2) {
+        positions.set(comp[0], { x: cx - r, y: cy });
+        positions.set(comp[1], { x: cx + r, y: cy });
+      } else {
+        comp.forEach((id, j) => {
+          const ang = -Math.PI / 2 + (2 * Math.PI * j / comp.length);
+          positions.set(id, { x: cx + r * Math.cos(ang), y: cy + r * Math.sin(ang) });
+        });
+      }
+    });
+
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const ruleColor = rule => {
+      const r = String(rule || '').toUpperCase();
+      if (r.includes('RT001')) return '#ef4444';
+      if (r.includes('RT006')) return '#f97316';
+      if (r.includes('RT003')) return '#3b82f6';
+      if (r.includes('RT004')) return '#a855f7';
+      if (r.includes('RT005')) return '#f59e0b';
+      if (r.includes('RT008')) return '#06b6d4';
+      return '#64748b';
+    };
+    const edgesSvg = keptEdges.map(e => {
+      const a = positions.get(e.source), b = positions.get(e.target);
+      if (!a || !b) return '';
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len = Math.max(1, Math.sqrt(dx*dx + dy*dy));
+      const ux = dx / len, uy = dy / len;
+      const x1 = a.x + ux * 18, y1 = a.y + uy * 18, x2 = b.x - ux * 22, y2 = b.y - uy * 22;
+      const col = ruleColor(e.rule);
+      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${col}" stroke-width="2.2" stroke-opacity="0.78" marker-end="url(#arrow)"/>`;
+    }).join('');
+    const nodesSvg = keptNodes.map(id => {
+      const p = positions.get(id);
+      if (!p) return '';
+      const st = nodeStats.get(id) || {};
+      const isSubject = subjectNodes.has(id);
+      const fill = isSubject ? '#7f1d1d' : '#0f172a';
+      const stroke = isSubject ? '#f87171' : '#60a5fa';
+      const label = esc(id.length > 18 ? id.slice(0, 15) + '…' : id);
+      const r = isSubject ? 15 : 10;
+      return `<g><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="2.2"/><text x="${p.x.toFixed(1)}" y="${(p.y + r + 12).toFixed(1)}" fill="#e5e7eb" font-size="10" font-family="Arial" text-anchor="middle" font-weight="700">${label}</text></g>`;
+    }).join('');
+    const note = omitted > 0 ? ` · ${omitted} sampled endpoint/context node(s) omitted from graph; full rows remain in CSV export.` : '';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f8fafc" opacity="0.9"/></marker><filter id="glow"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect width="100%" height="100%" fill="#020617"/><text x="22" y="24" fill="#cbd5e1" font-size="13" font-family="Arial" font-weight="700">Deterministic Evidence Graph</text><text x="22" y="42" fill="#94a3b8" font-size="10" font-family="Arial">All deterministic subject accounts are included; high-volume endpoints may be sampled${esc(note)}</text><g filter="url(#glow)">${edgesSvg}${nodesSvg}</g><g transform="translate(${W-375},18)"><circle cx="0" cy="0" r="7" fill="#7f1d1d" stroke="#f87171"/><text x="13" y="4" fill="#cbd5e1" font-size="10" font-family="Arial">flagged deterministic subject</text><circle cx="185" cy="0" r="6" fill="#0f172a" stroke="#60a5fa"/><text x="198" y="4" fill="#cbd5e1" font-size="10" font-family="Arial">evidence counterparty/sample</text></g></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  } catch (err) {
+    console.warn('Report evidence graph generation failed:', err);
+    return null;
+  }
+}
+
+function computeEvidencePartitions(gd, pats) {
+  const txs = gd?.txs || [];
+  const allFlagged = allFlaggedSet(pats);
+  const directEdgeIndices = new Set();
+  const edgeRuleIndex = new Map();
+  const addDirect = (idx, rule) => {
+    if (!Number.isFinite(idx)) return;
+    directEdgeIndices.add(idx);
+    if (!edgeRuleIndex.has(idx)) edgeRuleIndex.set(idx, new Set());
+    edgeRuleIndex.get(idx).add(String(rule || 'DIRECT').toUpperCase());
+  };
+  if (pats?.traces) {
+    pats.traces.forEach(tr => {
+      if (!isInvestigativeTrace(tr)) return;
+      (tr.ruleAnalysis || []).forEach(ra => {
+        (ra.edgeIndices || []).forEach(idx => addDirect(idx, ra.rule || tr.dominantRule || 'RULE'));
+      });
+    });
+  }
+  // Report-governance reconciliation: if a summary says RT-003/RT-008 occurred,
+  // every row used by that pair-level summary must be Direct Evidence, not context.
+  (pats?.velocityPairs || []).forEach(pair => (pair.edgeIndices || []).forEach(idx => addDirect(idx, 'RT003')));
+  (pats?.rt008Pairs || []).forEach(pair => (pair.edgeIndices || []).forEach(idx => addDirect(idx, 'RT008')));
+  // Repeated closed ring campaigns often have many ring instances. If the worker emits
+  // top-K direct evidence only, do not mislabel the rest as context. Promote same-amount
+  // cycle-node edges as additional RT-001 evidence when the cycle has 3+ nodes.
+  const cycleNodes = pats?.cycles || new Set();
+  if (cycleNodes.size >= 3) {
+    const directCycleAmounts = [...directEdgeIndices]
+      .map(i => txs[i])
+      .filter(tx => tx && cycleNodes.has(tx.sender) && cycleNodes.has(tx.receiver))
+      .map(tx => Number(tx.amount || 0))
+      .filter(a => a > 0)
+      .sort((a,b)=>a-b);
+    const median = directCycleAmounts.length ? directCycleAmounts[Math.floor(directCycleAmounts.length/2)] : 0;
+    if (median > 0) {
+      txs.forEach((tx, i) => {
+        if (directEdgeIndices.has(i)) return;
+        if (!cycleNodes.has(tx.sender) || !cycleNodes.has(tx.receiver)) return;
+        const a = Number(tx.amount || 0);
+        if (a > 0 && Math.abs(a - median) / Math.max(median, 1) <= 0.08) addDirect(i, 'RT001_ADDITIONAL');
+      });
+    }
+  }
+  const txEntries = txs.map((tx, i) => ({ tx, i }));
+  const directEvidenceEntries = txEntries.filter(({ i }) => directEdgeIndices.has(i));
+  const directEvidenceNodeSet = new Set();
+  directEvidenceEntries.forEach(({ tx }) => {
+    if (tx?.sender) directEvidenceNodeSet.add(tx.sender);
+    if (tx?.receiver) directEvidenceNodeSet.add(tx.receiver);
+  });
+  const relatedEntries = txEntries.filter(({ tx, i }) => !directEdgeIndices.has(i) && (allFlagged.has(tx.sender) || allFlagged.has(tx.receiver)));
+  const relatedSet = new Set(relatedEntries.map(e => e.i));
+  const statNodes = new Set([...(pats?.zScoreEscalations || []), ...(pats?.zScoreAnomalies || [])].filter(id => !allFlagged.has(id) && !directEvidenceNodeSet.has(id)));
+  const statReviewEntries = txEntries.filter(({ tx, i }) => !directEdgeIndices.has(i) && !relatedSet.has(i) && (statNodes.has(tx.sender) || statNodes.has(tx.receiver)));
+  return { allFlagged, directEdgeIndices, edgeRuleIndex, directEvidenceEntries, relatedEntries, statReviewEntries, directEvidenceNodeSet };
+}
+
+function riskColor(s){return s>=100?"#ef4444":s>=85?"#a855f7":s>=70?"#f59e0b":s>=50?"#fcd34d":s>=25?"#3b82f6":"#10b981";}
+function riskLabel(s){return s>=100?"CRITICAL RISK":s>=85?"COLLUSION NETWORK":s>=70?"HIGH RISK":s>=50?"MEDIUM RISK":s>=25?"MONITORING":"CLEAN";}
+
+function formatKES(val) {
+  val = Number(val || 0);
+  if (!Number.isFinite(val)) return "KES 0";
+  if (val >= 1000000000) return `KES ${(val / 1000000000).toFixed(2)}B`;
+  if (val >= 1000000) return `KES ${(val / 1000000).toFixed(2)}M`;
+  if (val >= 1000) return `KES ${(val / 1000).toFixed(1)}K`;
+  return `KES ${val.toLocaleString()}`;
+}
+
+const RT003_PRESET_WINDOWS = {
+  strict: [
+    { ms: 300000, minCount: 4, weight: 1.0 },
+    { ms: 600000, minCount: 5, weight: 0.75 },
+    { ms: 900000, minCount: 6, weight: 0.50 }
+  ],
+  standard: [
+    { ms: 300000, minCount: 4, weight: 1.0 },
+    { ms: 600000, minCount: 5, weight: 0.75 },
+    { ms: 900000, minCount: 6, weight: 0.50 }
+  ],
+  loose: [
+    { ms: 300000, minCount: 5, weight: 0.75 },
+    { ms: 600000, minCount: 7, weight: 0.45 },
+    { ms: 900000, minCount: 9, weight: 0.25 }
+  ]
+};
+
+function cloneRt003Windows(mode = "standard") {
+  return (RT003_PRESET_WINDOWS[mode] || RT003_PRESET_WINDOWS.standard).map(w => ({ ...w }));
+}
+
+function deserializeSnapshot(obj) {
+  if (Array.isArray(obj)) return obj.map(deserializeSnapshot);
+  if (obj && typeof obj === 'object') {
+    if (obj.__rtType === 'Set') return new Set(obj.value || []);
+    if (obj.__rtType === 'Map') return new Map(obj.value || []);
+    const res = {};
+    Object.keys(obj).forEach(k => { res[k] = deserializeSnapshot(obj[k]); });
+    return res;
+  }
+  return obj;
+}
+
+function normalizePatsContract(raw = {}) {
+  return {
+    ...raw,
+    hubs: raw.hubs instanceof Set ? raw.hubs : new Set(raw.hubs || []),
+    verifiedHubs: raw.verifiedHubs instanceof Set ? raw.verifiedHubs : new Set(raw.verifiedHubs || []),
+    velocityNodes: raw.velocityNodes instanceof Set ? raw.velocityNodes : new Set(raw.velocityNodes || []),
+    velocityPairs: raw.velocityPairs || [],
+    cycles: raw.cycles instanceof Set ? raw.cycles : new Set(raw.cycles || []),
+    cycleInstances: raw.cycleInstances || [],
+    collusionNodes: raw.collusionNodes instanceof Set ? raw.collusionNodes : new Set(raw.collusionNodes || []),
+    passthroughNodes: raw.passthroughNodes instanceof Set ? raw.passthroughNodes : new Set(raw.passthroughNodes || []),
+    scatterNodes: raw.scatterNodes instanceof Set ? raw.scatterNodes : new Set(raw.scatterNodes || []),
+    denseCommunities: raw.denseCommunities || [],
+    denseNodes: raw.denseNodes instanceof Set ? raw.denseNodes : new Set(raw.denseNodes || []),
+    rt008Pairs: raw.rt008Pairs || [],
+    rt008Nodes: raw.rt008Nodes instanceof Set ? raw.rt008Nodes : new Set(raw.rt008Nodes || []),
+    rt010Nodes: raw.rt010Nodes instanceof Set ? raw.rt010Nodes : new Set(raw.rt010Nodes || []),
+    edgeRiskNodes: raw.edgeRiskNodes instanceof Set ? raw.edgeRiskNodes : new Set(raw.edgeRiskNodes || []),
+    zScoreAnomalies: raw.zScoreAnomalies instanceof Set ? raw.zScoreAnomalies : new Set(raw.zScoreAnomalies || []),
+    zScoreEscalations: raw.zScoreEscalations instanceof Set ? raw.zScoreEscalations : new Set(raw.zScoreEscalations || []),
+    zScores: raw.zScores instanceof Map ? raw.zScores : new Map(raw.zScores || []),
+    profiles: raw.profiles instanceof Map
+      ? raw.profiles
+      : Array.isArray(raw.profiles)
+        ? new Map(raw.profiles)
+        : new Map(Object.entries(raw.profiles || {})),
+    results: raw.results || {},
+    traces: raw.traces || []
+  };
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // COMPONENT: TrustRegistry
@@ -1095,21 +1638,22 @@ function SummaryStats({txCount,nodeCount,volume,pats}){
   const flagged=allFlagged.size;
   const r=50,circ=2*Math.PI*r,dash=circ*(score/100);
   const[showTip,setShowTip]=useState(false);
+  
+  const severities = { CRITICAL: 0, COLLUSION: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
+  if (pats.traces) {
+      pats.traces.forEach(t => {
+          if (severities[t.severity] !== undefined) severities[t.severity]++;
+      });
+  }
+
   const breakdown=[];
+  if(severities.CRITICAL>0) breakdown.push({label:`CRITICAL RISK — ${severities.CRITICAL} account(s)`, color:"#ef4444"});
+  if(severities.COLLUSION>0) breakdown.push({label:`COLLUSION NETWORK — ${severities.COLLUSION} account(s)`, color:"#a855f7"});
+  if(severities.HIGH>0) breakdown.push({label:`HIGH RISK — ${severities.HIGH} account(s)`, color:"#f59e0b"});
+  if(severities.MEDIUM>0) breakdown.push({label:`MEDIUM RISK — ${severities.MEDIUM} account(s)`, color:"#fcd34d"});
+  if(severities.LOW>0) breakdown.push({label:`LOW RISK / MONITORING — ${severities.LOW} account(s)`, color:"#3b82f6"});
+  if(pats?.verifiedHubs?.size>0) breakdown.push({label:`VERIFIED TRUSTED — ${pats.verifiedHubs.size} account(s)`, color:"#10b981"});
   
-  if(pats?.scatterNodes?.size>0)   breakdown.push({label:`ATO Scatter — ${pats.scatterNodes.size} account${pats.scatterNodes.size>1?"s":""}`,pts:45,color:"#ef4444"});
-  if(pats?.cycles?.size>0)         breakdown.push({label:`Circular ring — ${pats.cycles.size} account${pats.cycles.size>1?"s":""}`,pts:40,color:"#ef4444"});
-  if(pats?.denseNodes?.size>0)     breakdown.push({label:`Dense community — ${pats.denseNodes.size} account${pats.denseNodes.size>1?"s":""}`,pts:35,color:"#be123c"});
-  if(pats?.collusionNodes?.size>0) breakdown.push({label:`Agent collusion — ${pats.collusionNodes.size} account${pats.collusionNodes.size>1?"s":""}`,pts:35,color:"#a855f7"});
-  if(pats?.rt008Nodes?.size>0)     breakdown.push({label:`30-Day Structuring (RT-008) — ${pats.rt008Nodes.size} account${pats.rt008Nodes.size>1?"s":""}`,pts:35,color:"#ef4444"});
-  if(pats?.passthroughNodes?.size>0) breakdown.push({label:`Pass-through pipe — ${pats.passthroughNodes.size} account${pats.passthroughNodes.size>1?"s":""}`,pts:30,color:"#f59e0b"});
-  if(pats?.zScoreEscalations?.size>0) breakdown.push({label:`Z-Score Escalation (>3.5σ) — ${pats.zScoreEscalations.size} account${pats.zScoreEscalations.size>1?"s":""}`,pts:25,color:"#ef4444"});
-  if(pats?.hubs?.size>0)           breakdown.push({label:`Unverified hub — ${pats.hubs.size} account${pats.hubs.size>1?"s":""}`,pts:25,color:"#f59e0b"});
-  if(pats?.velocityPairs?.length>0)breakdown.push({label:`Velocity structuring — ${pats.velocityPairs.length} pair${pats.velocityPairs.length>1?"s":""}`,pts:20,color:"#06b6d4"});
-  if(pats?.zScoreAnomalies?.size>0) breakdown.push({label:`Z-Score Anomaly (>3.0σ) — ${pats.zScoreAnomalies.size} account${pats.zScoreAnomalies.size>1?"s":""}`,pts:15,color:"#fcd34d"});
-  if(pats?.verifiedHubs?.size>0)   breakdown.push({label:`${pats.verifiedHubs.size} verified hub${pats.verifiedHubs.size>1?"s":""} neutralised`,pts:0,color:"#10b981"});
-  
-  const rawTotal=breakdown.filter(b=>b.pts>0).reduce((s,b)=>s+b.pts,0);
   return(
     <div style={{padding:"14px 16px",borderBottom:"1px solid var(--b0)",flexShrink:0}}>
       <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:12}}>
@@ -1121,28 +1665,26 @@ function SummaryStats({txCount,nodeCount,volume,pats}){
           <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:14,fontWeight:700,color:rc,fontFamily:"'JetBrains Mono',monospace"}}>{score}</div>
           {showTip&&(
             <div style={{position:"absolute",left:58,top:-8,zIndex:200,background:"var(--bg-s)",border:"1px solid var(--b2)",borderRadius:8,padding:"11px 13px",minWidth:240,boxShadow:"0 12px 40px rgba(0,0,0,.8)",animation:"rt-tooltip-in .15s ease both",pointerEvents:"none"}}>
-              <div style={{fontSize:8,letterSpacing:"0.18em",color:"var(--tx3)",marginBottom:9,fontFamily:"'Rajdhani',sans-serif"}}>SCORE BREAKDOWN · HOW THIS WAS CALCULATED</div>
+              <div style={{fontSize:8,letterSpacing:"0.18em",color:"var(--tx3)",marginBottom:9,fontFamily:"'Rajdhani',sans-serif"}}>CERTAINTY ESCALATIONS · V6.0 CONSENSUS</div>
               {breakdown.map((b,i)=>(
                 <div key={i} style={{display:"flex",alignItems:"center",gap:8,marginBottom:7}}>
                   <div style={{width:3,height:28,borderRadius:2,background:b.color,flexShrink:0}}/>
                   <div style={{flex:1}}>
                     <div style={{fontSize:10,color:"var(--tx1)",lineHeight:1.3}}>{b.label}</div>
-                    <div style={{fontSize:8,color:"var(--tx3)",marginTop:1}}>{b.pts>0?`Detected pattern — contributes ${b.pts} points`:"Exempted — Risk Score not penalised"}</div>
+                    <div style={{fontSize:8,color:"var(--tx3)",marginTop:1}}>Categorized by Final Consensus Certainty</div>
                   </div>
-                  <div style={{fontSize:13,fontFamily:"'JetBrains Mono',monospace",color:b.color,fontWeight:700}}>{b.pts>0?`+${b.pts}`:"✓0"}</div>
                 </div>
               ))}
               <div style={{borderTop:"1px solid var(--b0)",marginTop:7,paddingTop:7}}>
-                <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={{fontSize:9,color:"var(--tx3)"}}>Raw total</span><span style={{fontSize:10,fontFamily:"'JetBrains Mono',monospace",color:"var(--tx2)"}}>{rawTotal} pts</span></div>
                 <div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontSize:9,color:"var(--tx3)"}}>Final score (capped at 100)</span><span style={{fontSize:11,fontFamily:"'JetBrains Mono',monospace",color:rc,fontWeight:700}}>{score}</span></div>
               </div>
-              <div style={{fontSize:8,color:"var(--tx3)",marginTop:7,lineHeight:1.5,borderTop:"1px solid var(--b0)",paddingTop:6}}>Verified entities are exempted from RT-002 scoring. They remain monitored for RT-001 and RT-003. This breakdown is admissible as methodology documentation.</div>
+              <div style={{fontSize:8,color:"var(--tx3)",marginTop:7,lineHeight:1.5,borderTop:"1px solid var(--b0)",paddingTop:6}}>Score calculated probabilistically via Trust Diffusion, Archetype Suppression, and Corroboration Matrices.</div>
             </div>
           )}
         </div>
         <div>
           <div style={{fontSize:13,fontWeight:700,color:rc,fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em"}}>{rl}</div>
-          <div style={{fontSize:10,color:"var(--tx3)",letterSpacing:"0.1em"}}>RISK SCORE{breakdown.length?" · HOVER FOR BREAKDOWN":""}</div>
+          <div style={{fontSize:10,color:"var(--tx3)",letterSpacing:"0.1em"}}>SYSTEM RISK SCORE{breakdown.length?" · HOVER FOR ESCALATIONS":""}</div>
         </div>
       </div>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5}}>
@@ -1169,8 +1711,20 @@ function InsightBanner({insights,pats,nodes}){
   if(top.severity.label==="CLEAN"||top.severity.label==="VERIFIED")return null;
   const buildSentence=()=>{
     switch(top.code){
-      case"RT-001":{const sz=pats.cycles.size;const edgeCt=top.detail.match(/across (\d+) transaction/)?.[1]||"multiple";return`A closed money ring involving ${sz.toLocaleString()} account${sz>1?"s":""} was detected — funds are cycling back to their origin across ${edgeCt} transactions. This is the signature of multi-hop layering designed to obscure the source of funds.`;}
-      case"RT-004":{const sz=pats.collusionNodes.size;return`${sz} account${sz>1?"s":""} show the SACCO agent collusion signature — a hub node is receiving directly from accounts doing structured, uniform-amount transfers over KES 100K. Cross-reference against your SACCO staff register immediately.`;}
+      case"RT-001":{
+        const sz = pats.cycles.size;
+        const edgeCt = top.detail.match(/across (\d+) transaction/)?.[1] || "multiple";
+        const instances = pats.cycleInstances || [];
+        const ringCount = instances.length;
+        const topRing   = instances[0];
+        const ringPhrase = ringCount > 1
+          ? `${ringCount} distinct rings found. Top ring: ${topRing?.hopCount || '?'}-account loop (${Math.round((topRing?.conf||0)*100)}% confidence). `
+          : topRing
+            ? `A ${topRing.hopCount}-account loop observed (${Math.round((topRing.conf||0)*100)}% confidence). `
+            : '';
+        return `${sz.toLocaleString()} account${sz>1?"s":""} implicated in closed money ring${ringCount>1?"s":""} — funds cycling back to their origin across ${edgeCt} transactions. ${ringPhrase}This is a closed-flow structural indicator requiring corroboration before any conclusion of laundering.`;
+      }
+      case"RT-004":{const sz=pats.collusionNodes.size;return`${sz} account${sz>1?"s":""} show indicators consistent with possible SACCO/agent collusion — a hub node is receiving directly from accounts with structured, uniform-amount transfer behavior over KES 100K. Cross-reference against your SACCO staff register and verify business purpose.`;}
       case"RT-002":{const topHub=[...nodes].filter(n=>pats.hubs.has(n.id)).sort((a,b)=>b.totalVolIn-a.totalVolIn)[0];return topHub?`Account ${topHub.id} is acting as an unverified aggregator hub — collecting KES ${(topHub.totalVolIn/1000).toFixed(0)}K from ${topHub.inDeg} unrelated sources. If this is a legitimate institution, add it to the Trusted Entity Registry to remove the alert.`:`${pats.hubs.size} unverified aggregator hub${pats.hubs.size>1?"s":""} detected. Add known corporate accounts to the Trusted Entity Registry to refine your results.`;}
       case"RT-003":{const tp=[...pats.velocityPairs].sort((a,b)=>b.count-a.count)[0];return tp?`${tp.count} transfers were executed between ${tp.from} and ${tp.to} in just ${Math.round(tp.timeSpanMs/60000)} minute${Math.round(tp.timeSpanMs/60000)===1?"":"s"} — this matches the structuring pattern used to stay below the CBK KES 1,000,000 Cash Transaction Report threshold.`:top.detail;}
       default:return top.detail;
@@ -1205,7 +1759,18 @@ function FindingCard({ ins, index }) {
       </button>
       {expanded && (
         <div style={{animation:"rt-glow-in 0.2s ease both"}}>
-          <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.6,marginBottom:ins.actions.length?6:0}}>{ins.detail}</div>
+          <div style={{fontSize:10,color:"var(--tx2)",lineHeight:1.6,marginBottom:ins.actions.length||ins.traceNodes?.length?6:0}}>{ins.detail}</div>
+          {ins.traceNodes && ins.traceNodes.length > 0 && (
+            <div style={{marginBottom:6,padding:"6px 8px",background:"rgba(0,0,0,.25)",border:"1px solid var(--b0)",borderRadius:5}}>
+              <div style={{fontSize:7,letterSpacing:"0.16em",textTransform:"uppercase",color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:5}}>TOP ACCOUNTS BY CERTAINTY</div>
+              {ins.traceNodes.map((n,i)=>(
+                <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:i<ins.traceNodes.length-1?4:0}}>
+                  <span style={{fontSize:9,color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace",overflow:"hidden",textOverflow:"ellipsis",maxWidth:"68%",whiteSpace:"nowrap"}}>{n.id}</span>
+                  <span style={{fontSize:9,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:n.certainty>=0.75?"#ef4444":n.certainty>=0.50?"#f59e0b":"#fcd34d"}}>{Math.round(n.certainty*100)}%</span>
+                </div>
+              ))}
+            </div>
+          )}
           {ins.actions.length>0&&<div style={{fontSize:9,color:"var(--tx3)",lineHeight:1.9,borderTop:"1px solid var(--b0)",paddingTop:6}}>{ins.actions.map((a,j)=><div key={j} style={{display:"flex",gap:4}}><span style={{color:ins.severity.color,flexShrink:0}}>›</span><span>{a}</span></div>)}</div>}
         </div>
       )}
@@ -1417,42 +1982,86 @@ function InvestigationSetupModal({onConfirm}){
 // COMPONENT: SettingsModal
 // ═══════════════════════════════════════════════════════════════════════════════
 function SettingsModal({currentConfig, onConfirm, onCancel}){
+  const PRESETS = {
+    strict: { label: "🔒 STRICT", desc: "High sensitivity for targeted investigations; statistical review remains capped.", RT003_WINDOWS: cloneRt003Windows("strict"), RT006_SCATTER_LUMP: 300000, RT008_30_DAY_MIN_VOL: 500000, STAT_Z_THRESHOLD: 2.8 },
+    standard: { label: "⚖️ STANDARD", desc: "Precision-first routine screening.", RT003_WINDOWS: cloneRt003Windows("standard"), RT006_SCATTER_LUMP: 500000, RT008_30_DAY_MIN_VOL: 800000, STAT_Z_THRESHOLD: 3.0 },
+    loose: { label: "🔓 LOOSE", desc: "Reduced false positives. Use for high-volume institutional batch processing.", RT003_WINDOWS: cloneRt003Windows("loose"), RT006_SCATTER_LUMP: 750000, RT008_30_DAY_MIN_VOL: 1200000, STAT_Z_THRESHOLD: 3.5 }
+  };
   const [cfg, setCfg] = useState(currentConfig);
-  const update = (k, v) => setCfg(c => ({...c, [k]: Number(v)}));
+  const [mode, setMode] = useState('custom');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const update = (k, v) => { setCfg(c => ({...c, [k]: Number(v)})); setMode('custom'); };
+  const applyPreset = (key) => {
+    const p = PRESETS[key];
+    setCfg(c => ({...c, RT003_WINDOWS: p.RT003_WINDOWS.map(w => ({...w})), RT006_SCATTER_LUMP: p.RT006_SCATTER_LUMP, RT008_30_DAY_MIN_VOL: p.RT008_30_DAY_MIN_VOL, STAT_Z_THRESHOLD: p.STAT_Z_THRESHOLD }));
+    setMode(key);
+  };
+  const updateRt003SessionWindow = (value) => {
+    const ms = Math.max(300000, Math.min(Number(value) || 7200000, 7200000));
+    setCfg(c => {
+      const wins = (c.RT003_WINDOWS || cloneRt003Windows("standard")).map(w => ({...w}));
+      wins[2] = { ...wins[2], ms };
+      return { ...c, RT003_WINDOWS: wins };
+    });
+    setMode('custom');
+  };
+
+  const presetBtnStyle = (key) => ({
+    flex:1, padding:"10px 8px", background: mode === key ? "rgba(0,212,255,.15)" : "rgba(255,255,255,.03)",
+    border: mode === key ? "1px solid rgba(0,212,255,.5)" : "1px solid var(--b1)",
+    borderRadius:6, cursor:"pointer", textAlign:"center", transition:"all .2s"
+  });
 
   return (
     <div style={{position:"fixed",inset:0,background:"rgba(2,8,19,.95)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:9999,backdropFilter:"blur(8px)"}}>
-      <div className="rt-modal" style={{background:"var(--bg-s)",border:"1px solid var(--b2)",borderRadius:10,width:480,padding:"24px",boxShadow:"0 24px 80px rgba(0,0,0,.7)"}}>
+      <div className="rt-modal" style={{background:"var(--bg-s)",border:"1px solid var(--b2)",borderRadius:10,width:520,padding:"24px",boxShadow:"0 24px 80px rgba(0,0,0,.7)"}}>
         <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:18}}>
           <div style={{width:8,height:8,borderRadius:"50%",background:"#00d4ff",boxShadow:"0 0 10px #00d4ff"}}/>
           <div style={{fontSize:16,fontWeight:700,color:"var(--tx1)",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.08em"}}>ENGINE CONFIGURATION</div>
         </div>
-        <div style={{fontSize:11,color:"var(--tx2)",marginBottom:20,lineHeight:1.6}}>
-          Adjust the hybrid stack deterministic and statistical parameters. Any changes will instantly re-hash the RULESET_SHA256 forensic seal and recalculate the graph.
+        <div style={{fontSize:11,color:"var(--tx2)",marginBottom:16,lineHeight:1.6}}>
+          Select a detection sensitivity tier. Changes re-hash the RULESET_SHA256 forensic seal.
         </div>
         
-        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16,marginBottom:24}}>
-          <div>
-            <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-003 VELOCITY WINDOW (MS)</label>
-            <input type="number" value={cfg.RT003_VELOCITY_WINDOW_MS} onChange={e=>update("RT003_VELOCITY_WINDOW_MS", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
-          </div>
-          <div>
-            <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-006 SCATTER LUMP (KES)</label>
-            <input type="number" value={cfg.RT006_SCATTER_LUMP} onChange={e=>update("RT006_SCATTER_LUMP", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
-          </div>
-          <div>
-            <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-008 30-DAY MIN VOL (KES)</label>
-            <input type="number" value={cfg.RT008_30_DAY_MIN_VOL} onChange={e=>update("RT008_30_DAY_MIN_VOL", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
-          </div>
-          <div>
-            <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>Z-SCORE THRESHOLD (σ)</label>
-            <input type="number" step="0.1" value={cfg.STAT_Z_THRESHOLD} onChange={e=>update("STAT_Z_THRESHOLD", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
-          </div>
+        <div style={{display:"flex",gap:8,marginBottom:20}}>
+          {Object.entries(PRESETS).map(([key, p]) => (
+            <button key={key} onClick={() => applyPreset(key)} style={presetBtnStyle(key)}>
+              <div style={{fontSize:13,fontWeight:700,color: mode === key ? "#00d4ff" : "var(--tx1)",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em"}}>{p.label}</div>
+              <div style={{fontSize:9,color:"var(--tx3)",marginTop:4,lineHeight:1.4}}>{p.desc}</div>
+            </button>
+          ))}
         </div>
+        
+        {mode === 'custom' && <div style={{fontSize:10,color:"#ff9500",marginBottom:12,padding:"6px 10px",background:"rgba(255,149,0,.08)",borderRadius:4,border:"1px solid rgba(255,149,0,.2)"}}>⚠ Custom mode — forensic reproducibility may vary from standard presets.</div>}
+        
+        <button onClick={() => setShowAdvanced(!showAdvanced)} style={{background:"none",border:"none",color:"var(--tx3)",fontSize:10,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em",marginBottom: showAdvanced ? 12 : 0,padding:0}}>
+          {showAdvanced ? "▾ HIDE" : "▸ SHOW"} ADVANCED PARAMETERS
+        </button>
+        
+        {showAdvanced && (
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:16,padding:"12px",background:"rgba(255,255,255,.02)",borderRadius:6,border:"1px solid var(--b1)"}}>
+            <div>
+              <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-003 SESSION WINDOW CAP (MS)</label>
+              <input type="number" value={(cfg.RT003_WINDOWS || [])[2]?.ms || 7200000} onChange={e=>updateRt003SessionWindow(e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
+            </div>
+            <div>
+              <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-006 SCATTER LUMP (KES)</label>
+              <input type="number" value={cfg.RT006_SCATTER_LUMP} onChange={e=>update("RT006_SCATTER_LUMP", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
+            </div>
+            <div>
+              <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>RT-008 30-DAY MIN VOL (KES)</label>
+              <input type="number" value={cfg.RT008_30_DAY_MIN_VOL} onChange={e=>update("RT008_30_DAY_MIN_VOL", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
+            </div>
+            <div>
+              <label style={{display:"block",fontSize:9,color:"var(--tx3)",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>Z-SCORE THRESHOLD (σ)</label>
+              <input type="number" step="0.1" value={cfg.STAT_Z_THRESHOLD} onChange={e=>update("STAT_Z_THRESHOLD", e.target.value)} style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:11,fontFamily:"'JetBrains Mono',monospace"}}/>
+            </div>
+          </div>
+        )}
 
-        <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
+        <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:16}}>
           <button className="rt-btn" onClick={onCancel} style={{padding:"6px 14px",background:"none",border:"1px solid var(--b1)",borderRadius:5,color:"var(--tx2)",fontSize:11,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em",fontWeight:600}}>CANCEL</button>
-          <button className="rt-btn" onClick={()=>onConfirm(cfg)} style={{padding:"6px 18px",background:"rgba(0,212,255,.1)",border:"1px solid rgba(0,212,255,.4)",borderRadius:5,color:"#00d4ff",fontSize:11,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em",fontWeight:700}}>APPLY SETTINGS</button>
+          <button className="rt-btn" onClick={()=>onConfirm(cfg)} style={{padding:"6px 18px",background:"rgba(0,212,255,.1)",border:"1px solid rgba(0,212,255,.4)",borderRadius:5,color:"#00d4ff",fontSize:11,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em",fontWeight:700}}>APPLY {mode !== 'custom' ? mode.toUpperCase() : ''} SETTINGS</button>
         </div>
       </div>
     </div>
@@ -1462,9 +2071,7 @@ function SettingsModal({currentConfig, onConfirm, onCancel}){
 // ═══════════════════════════════════════════════════════════════════════════════
 // COMPONENT: ExportButton
 // ═══════════════════════════════════════════════════════════════════════════════
-const PRINT_POPUP_BLOCKED_MSG="Pop-up blocked — allow RingTrace to open windows (Police Report / STR need a print preview tab).";
-
-function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,trustedEntities,fileHash,history,investigator,uboMergeStats}){
+function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,trustedEntities,fileHash,history,investigator,uboMergeStats,engineConfig}){
   const[open,setOpen]=useState(false);const[caseModal,setCaseModal]=useState(null);const[caseError,setCaseError]=useState("");
   const writePopoutAndPrint=(win,title,html)=>{
     const fallbackDownload = () => {
@@ -1503,15 +2110,24 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
     const fl=gd.txs.filter(tx=>allFlagged.has(tx.sender)||allFlagged.has(tx.receiver));
     const rows=["timestamp,sender,receiver,amount,channel,flag_codes",...fl.map(tx=>{
       const f=[];
-      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001-CYCLE");
-      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006-SCATTER");
-      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004-COLLUSION");
-      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002-HUB");
-      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005-PIPE");
-      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003-VELOCITY");
-      if(pats.denseNodes?.has(tx.sender)||pats.denseNodes?.has(tx.receiver))f.push("RT-007-COMMUNITY");
-      if(pats.rt008Nodes?.has(tx.sender)||pats.rt008Nodes?.has(tx.receiver))f.push("RT-008-STRUCT");
-      if(pats.zScoreEscalations?.has(tx.sender)||pats.zScoreEscalations?.has(tx.receiver))f.push("STAT-E");
+      if (pats.results) {
+        const t1 = pats.results[tx.sender], t2 = pats.results[tx.receiver];
+        const s1 = t1 && t1.severity !== "CLEAN" ? t1.ruleAnalysis.filter(r=>(r.adjustedScore??r.confidence)>0).map(r=>r.rule.toUpperCase()) : [];
+        const s2 = t2 && t2.severity !== "CLEAN" ? t2.ruleAnalysis.filter(r=>(r.adjustedScore??r.confidence)>0).map(r=>r.rule.toUpperCase()) : [];
+        const merged = new Set([...s1, ...s2]);
+        if (pats.zScoreEscalations?.has(tx.sender) || pats.zScoreEscalations?.has(tx.receiver)) merged.add("STAT-E");
+        f.push(...merged);
+      } else {
+        if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001-CYCLE");
+        if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006-SCATTER");
+        if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004-COLLUSION");
+        if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002-HUB");
+        if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005-PIPE");
+        if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003-VELOCITY");
+        if(pats.denseNodes?.has(tx.sender)||pats.denseNodes?.has(tx.receiver))f.push("RT-007-COMMUNITY");
+        if(pats.rt008Nodes?.has(tx.sender)||pats.rt008Nodes?.has(tx.receiver))f.push("RT-008-STRUCT");
+        if(pats.zScoreEscalations?.has(tx.sender)||pats.zScoreEscalations?.has(tx.receiver))f.push("STAT-E");
+      }
       // escCsvField() neutralises CSV formula injection (=cmd|'/C calc'!A0 etc.)
       // so the exported file is safe to open directly in Excel / LibreOffice.
       return`"${escCsvField(tx.timestamp||"")}","${escCsvField(tx.sender)}","${escCsvField(tx.receiver)}",${tx.amount},"${escCsvField(tx.channel)}","${f.join("|")}"`;
@@ -1547,15 +2163,24 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
 
     fl.forEach((tx, i) => {
       const f = [];
-      if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001");
-      if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006");
-      if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004");
-      if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002");
-      if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005");
-      if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003");
-      if(pats.denseNodes?.has(tx.sender)||pats.denseNodes?.has(tx.receiver))f.push("RT-007");
-      if(pats.rt008Nodes?.has(tx.sender)||pats.rt008Nodes?.has(tx.receiver))f.push("RT-008");
-      if(pats.zScoreEscalations?.has(tx.sender)||pats.zScoreEscalations?.has(tx.receiver))f.push("STAT-E");
+      if (pats.results) {
+        const t1 = pats.results[tx.sender], t2 = pats.results[tx.receiver];
+        const s1 = t1 && t1.severity !== "CLEAN" ? t1.ruleAnalysis.filter(r=>(r.adjustedScore??r.confidence)>0).map(r=>r.rule.toUpperCase().slice(0, 6)) : [];
+        const s2 = t2 && t2.severity !== "CLEAN" ? t2.ruleAnalysis.filter(r=>(r.adjustedScore??r.confidence)>0).map(r=>r.rule.toUpperCase().slice(0, 6)) : [];
+        const merged = new Set([...s1, ...s2]);
+        if (pats.zScoreEscalations?.has(tx.sender) || pats.zScoreEscalations?.has(tx.receiver)) merged.add("STAT-E");
+        f.push(...merged);
+      } else {
+        if(pats.cycles.has(tx.sender)||pats.cycles.has(tx.receiver))f.push("RT-001");
+        if(pats.scatterNodes?.has(tx.sender)||pats.scatterNodes?.has(tx.receiver))f.push("RT-006");
+        if(pats.collusionNodes?.has(tx.sender)||pats.collusionNodes?.has(tx.receiver))f.push("RT-004");
+        if(pats.hubs.has(tx.sender)||pats.hubs.has(tx.receiver))f.push("RT-002");
+        if(pats.passthroughNodes?.has(tx.sender)||pats.passthroughNodes?.has(tx.receiver))f.push("RT-005");
+        if(pats.velocityNodes.has(tx.sender)||pats.velocityNodes.has(tx.receiver))f.push("RT-003");
+        if(pats.denseNodes?.has(tx.sender)||pats.denseNodes?.has(tx.receiver))f.push("RT-007");
+        if(pats.rt008Nodes?.has(tx.sender)||pats.rt008Nodes?.has(tx.receiver))f.push("RT-008");
+        if(pats.zScoreEscalations?.has(tx.sender)||pats.zScoreEscalations?.has(tx.receiver))f.push("STAT-E");
+      }
       
       let reasonStr = f.length > 0 ? `RingTrace Flags: ${f.join(", ")}.` : "Context Row (Not explicitly flagged).";
       if(tx.meta?.rawDetails) reasonStr += ` Raw: ${tx.meta.rawDetails}`;
@@ -1603,7 +2228,18 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
   };
   
   const startCaseExport=()=>{setCaseModal({mode:"export"});setCaseError("");setOpen(false);};
-  const handleCaseExport=async pw=>{try{const payload={rt:"1.0",exported:new Date().toISOString(),txs:gd.txs,pats_meta:{cycles:[...pats.cycles],hubs:[...pats.hubs],velocityNodes:[...pats.velocityNodes],velocityPairs:pats.velocityPairs,collusionNodes:[...(pats.collusionNodes||[])],passthroughNodes:[...(pats.passthroughNodes||[])],scatterNodes:[...(pats.scatterNodes||[])],denseCommunities:pats.denseCommunities,denseNodes:[...(pats.denseNodes||[])]},minAmount,trustedEntities:[...trustedEntities],fileHash,history,investigator};const envelope=await encryptCase(payload,pw);const a=document.createElement("a");a.download=`ringtrace_case_${Date.now()}.rtcase`;a.href=URL.createObjectURL(new Blob([envelope],{type:"application/octet-stream"}));a.click();setCaseModal(null);setCaseError("");}catch(e){setCaseError("Encryption failed: "+e.message);}};
+  function serializeSnapshot(obj) {
+    if (obj instanceof Set) return { __rtType: 'Set', value: [...obj] };
+    if (obj instanceof Map) return { __rtType: 'Map', value: [...obj.entries()] };
+    if (Array.isArray(obj)) return obj.map(serializeSnapshot);
+    if (obj !== null && typeof obj === 'object') {
+      const res = {};
+      for (const key in obj) res[key] = serializeSnapshot(obj[key]);
+      return res;
+    }
+    return obj;
+  }
+  const handleCaseExport=async pw=>{try{const payload={rt:"1.1",exported:new Date().toISOString(),txs:gd.txs,graphSnapshot:{nodes:gd.nodes,edges:gd.edges,txs:gd.txs},analysisSnapshot:serializeSnapshot(pats),engineConfig,minAmount,trustedEntities:[...trustedEntities],fileHash,history,investigator};const envelope=await encryptCase(payload,pw);const a=document.createElement("a");a.download=`ringtrace_case_${Date.now()}.rtcase`;a.href=URL.createObjectURL(new Blob([envelope],{type:"application/octet-stream"}));a.click();setCaseModal(null);setCaseError("");}catch(e){setCaseError("Encryption failed: "+e.message);}};
   
   const startCaseImport=()=>{const inp=document.createElement("input");inp.type="file";inp.accept=".rtcase";inp.onchange=async e=>{const f=e.target.files[0];if(!f)return;const text=await f.text();setCaseModal({mode:"import",importEnvelope:text});setCaseError("");};inp.click();setOpen(false);};
   const handleCaseImport=async pw=>{
@@ -1665,13 +2301,13 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
         )
         .join("");
 
-      const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><title>STR — ${escapeReportHtml(ref)}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Times New Roman',serif;font-size:11pt;color:#000;background:#fff;padding:25mm 20mm 20mm}.lh{text-align:center;border-bottom:3px double #000;padding-bottom:12px;margin-bottom:20px}.lh-t{font-size:22pt;font-weight:bold;letter-spacing:.15em;font-family:Arial}.lh-s{font-size:10pt;color:#444;margin-top:4px}.lh-b{display:inline-block;padding:3px 14px;border:1.5px solid #000;font-size:9pt;font-weight:bold;margin-top:6px;letter-spacing:.12em}.ref{display:flex;justify-content:space-between;font-size:9pt;color:#333;margin-bottom:16px;font-family:Arial}.addr{margin-bottom:20px;line-height:1.8}.subj{font-weight:bold;text-decoration:underline;margin-bottom:16px}h2{font-size:12pt;font-weight:bold;margin:18px 0 8px;text-transform:uppercase;border-bottom:1px solid #000;padding-bottom:3px;font-family:Arial;letter-spacing:.06em}p{line-height:1.7;margin-bottom:10px;text-align:justify}table{width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:12px;font-family:Arial}th{background:#000;color:#fff;padding:5px 8px;text-align:left;font-size:8pt;letter-spacing:.06em}td{padding:4px 8px;border:1px solid #ccc}tr:nth-child(even)td{background:#f8f8f8}.flag{display:inline-block;padding:1px 5px;border:1px solid #000;font-size:8pt;font-weight:bold;margin:1px}.decl{margin-top:20px;border:1px solid #000;padding:12px;background:#f9f9f9}.sig{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:30px}.sl{border-top:1px solid #000;padding-top:4px;margin-top:40px;font-size:9pt}.conf{text-align:center;font-size:8pt;letter-spacing:.15em;color:#666;margin-bottom:12px}.hash{font-family:monospace;font-size:8pt;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}.pagebreak{break-before:page;page-break-before:always}@media print{body{padding:10mm};@page{size:A4;margin:12mm}}</style></head><body><div class="conf">STRICTLY CONFIDENTIAL — FOR AUTHORISED REGULATORY USE ONLY</div><div class="lh"><div class="lh-t">△ RINGTRACE</div><div class="lh-s">Automated Transaction Intelligence System · Kenya</div><div class="lh-b">SUSPICIOUS TRANSACTION REPORT</div></div><div class="ref"><span><strong>STR Reference:</strong> ${escapeReportHtml(ref)}</span><span><strong>Analysis Fingerprint:</strong> <span class="hash">${escapeReportHtml(hashDisplay)}</span></span><span><strong>Date:</strong> ${escapeReportHtml(dateStr)}</span></div><div class="addr"><strong>TO:</strong> The Director<br/>Financial Reporting Centre (FRC)<br/>P.O. Box 61395 — 00200, Nairobi, Kenya<br/><em>frc.go.ke</em><br/><br/><strong>FROM:</strong> ${analystName} — RingTrace ${escapeReportHtml(engineVer)}<br/><strong>RE:</strong> STR — ${allFlagged.size} Implicated Account(s)</div><div class="subj">SUBJECT: SUSPICIOUS TRANSACTION REPORT — ${pri ? "CRITICAL PRIORITY" : "HIGH PRIORITY"}</div><h2>1. Introduction</h2><p>This STR is submitted pursuant to POCAMLA 2009 S.44 and the Financial Reporting Centre Act 2012. Automated graph-topology analysis of ${gd.txs.length.toLocaleString()} financial transaction records covering <strong>${escapeReportHtml(period)}</strong> identified patterns consistent with suspicious financial activity. Analysis integrity is verified by Analysis Fingerprint <span class="hash">${escapeReportHtml(hashDisplay)}</span>. Executed using rule version ${escapeReportHtml(engineVer)}.</p><h2>2. Findings</h2>${findingsHtml}<h2>3. Statistics</h2><table><tr><th>Metric</th><th>Value</th></tr><tr><td>Transactions analysed</td><td>${gd.txs.length.toLocaleString()}</td></tr><tr><td>Unique accounts</td><td>${gd.nodes.length.toLocaleString()}</td></tr><tr><td>Total volume</td><td>KES ${vol.toLocaleString()}</td></tr><tr><td>Flagged transactions</td><td>${flaggedTxs.length.toLocaleString()}</td></tr><tr><td>Implicated accounts</td><td>${allFlagged.size}</td></tr><tr><td>Verified entities (exempted)</td><td>${pats.verifiedHubs?.size || 0}</td></tr><tr><td>Analysis period</td><td>${escapeReportHtml(period)}</td></tr><tr><td>Engine Version</td><td>${escapeReportHtml(engineVer)}</td></tr><tr><td>Analysis Fingerprint</td><td><span class="hash">${escapeReportHtml(hashDisplay)}</span></td></tr></table><h2>4. Flagged Transactions (first 100)</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedRowsHtml}${flaggedTxs.length > 100 ? `<tr><td colspan="6" style="text-align:center;font-style:italic;color:#666">… ${flaggedTxs.length - 100} more. Export full CSV for complete dataset.</td></tr>` : ""}</tbody></table><h2>5. Recommended Actions</h2><table><tr><th>#</th><th>Action</th><th>Urgency</th></tr>${actionsRowsHtml}</table>${verifiedList}${auditHtml}<div class="decl"><strong>DECLARATION:</strong> This report was generated by RingTrace automated transaction analysis software. Findings represent statistical anomalies and do not constitute legal proof. Disclosing this report to any subject account holder may constitute a tipping-off offence under POCAMLA S.47.</div><div class="sig"><div><div class="sl">Compliance Officer Signature</div><div class="sl" style="margin-top:10px">Name / Designation</div></div><div><div class="sl">Date of Submission to FRC</div><div class="sl" style="margin-top:10px">Institution Stamp</div></div></div></body></html>`;
+      const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><title>STR — ${escapeReportHtml(ref)}</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Times New Roman',serif;font-size:11pt;color:#000;background:#fff;padding:25mm 20mm 20mm}.lh{text-align:center;border-bottom:3px double #000;padding-bottom:12px;margin-bottom:20px}.lh-t{font-size:22pt;font-weight:bold;letter-spacing:.15em;font-family:Arial}.lh-s{font-size:10pt;color:#444;margin-top:4px}.lh-b{display:inline-block;padding:3px 14px;border:1.5px solid #000;font-size:9pt;font-weight:bold;margin-top:6px;letter-spacing:.12em}.ref{display:flex;justify-content:space-between;font-size:9pt;color:#333;margin-bottom:16px;font-family:Arial}.addr{margin-bottom:20px;line-height:1.8}.subj{font-weight:bold;text-decoration:underline;margin-bottom:16px}h2{font-size:12pt;font-weight:bold;margin:18px 0 8px;text-transform:uppercase;border-bottom:1px solid #000;padding-bottom:3px;font-family:Arial;letter-spacing:.06em}p{line-height:1.7;margin-bottom:10px;text-align:justify}table{width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:12px;font-family:Arial}th{background:#000;color:#fff;padding:5px 8px;text-align:left;font-size:8pt;letter-spacing:.06em}td{padding:4px 8px;border:1px solid #ccc}tr:nth-child(even)td{background:#f8f8f8}.flag{display:inline-block;padding:1px 5px;border:1px solid #000;font-size:8pt;font-weight:bold;margin:1px}.decl{margin-top:20px;border:1px solid #000;padding:12px;background:#f9f9f9}.sig{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:30px}.sl{border-top:1px solid #000;padding-top:4px;margin-top:40px;font-size:9pt}.conf{text-align:center;font-size:8pt;letter-spacing:.15em;color:#666;margin-bottom:12px}.hash{font-family:monospace;font-size:8pt;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}.pagebreak{break-before:page;page-break-before:always}@media print{body{padding:10mm};@page{size:A4;margin:12mm}}</style></head><body><div class="conf">STRICTLY CONFIDENTIAL — FOR AUTHORISED REGULATORY USE ONLY</div><div class="lh"><div class="lh-t">△ RINGTRACE</div><div class="lh-s">Automated Transaction Intelligence System · Kenya</div><div class="lh-b">SUSPICIOUS TRANSACTION REPORT</div></div><div class="ref"><span><strong>STR Reference:</strong> ${escapeReportHtml(ref)}</span><span><strong>Analysis Fingerprint:</strong> <span class="hash">${escapeReportHtml(hashDisplay)}</span></span><span><strong>Date:</strong> ${escapeReportHtml(dateStr)}</span></div><div class="addr"><strong>TO:</strong> The Director<br/>Financial Reporting Centre (FRC)<br/>P.O. Box 61395 — 00200, Nairobi, Kenya<br/><em>frc.go.ke</em><br/><br/><strong>FROM:</strong> ${analystName} — RingTrace ${escapeReportHtml(engineVer)}<br/><strong>RE:</strong> STR — ${allFlagged.size} Implicated Account(s)</div><div class="subj">SUBJECT: INVESTIGATIVE ANALYSIS REPORT — ${pri ? "CRITICAL PRIORITY" : "HIGH PRIORITY"}</div><h2>1. Introduction</h2><p>This STR is submitted pursuant to POCAMLA 2009 S.44 and the Financial Reporting Centre Act 2012. Automated graph-topology analysis of ${gd.txs.length.toLocaleString()} financial transaction records covering <strong>${escapeReportHtml(period)}</strong> identified automated risk indicators requiring analyst review. Analysis integrity is verified by Analysis Fingerprint <span class="hash">${escapeReportHtml(hashDisplay)}</span>. Executed using rule version ${escapeReportHtml(engineVer)}.</p><h2>2. Findings</h2>${findingsHtml}<h2>3. Statistics</h2><table><tr><th>Metric</th><th>Value</th></tr><tr><td>Transactions analysed</td><td>${gd.txs.length.toLocaleString()}</td></tr><tr><td>Unique accounts</td><td>${gd.nodes.length.toLocaleString()}</td></tr><tr><td>Total volume</td><td>KES ${vol.toLocaleString()}</td></tr><tr><td>Flagged transactions</td><td>${flaggedTxs.length.toLocaleString()}</td></tr><tr><td>Implicated accounts</td><td>${allFlagged.size}</td></tr><tr><td>Verified entities (exempted)</td><td>${pats.verifiedHubs?.size || 0}</td></tr><tr><td>Analysis period</td><td>${escapeReportHtml(period)}</td></tr><tr><td>Engine Version</td><td>${escapeReportHtml(engineVer)}</td></tr><tr><td>Analysis Fingerprint</td><td><span class="hash">${escapeReportHtml(hashDisplay)}</span></td></tr></table><h2>4. Flagged Transactions (first 100)</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedRowsHtml}${flaggedTxs.length > 100 ? `<tr><td colspan="6" style="text-align:center;font-style:italic;color:#666">… ${flaggedTxs.length - 100} more. Export full CSV for complete dataset.</td></tr>` : ""}</tbody></table><h2>5. Recommended Actions</h2><table><tr><th>#</th><th>Action</th><th>Urgency</th></tr>${actionsRowsHtml}</table>${verifiedList}${auditHtml}<div class="decl"><strong>DECLARATION:</strong> This report was generated by RingTrace automated transaction analysis software. Findings represent statistical anomalies and do not constitute legal proof. Disclosing this report to any subject account holder may constitute a tipping-off offence under POCAMLA S.47.</div><div class="sig"><div><div class="sl">Compliance Officer Signature</div><div class="sl" style="margin-top:10px">Name / Designation</div></div><div><div class="sl">Date of Submission to FRC</div><div class="sl" style="margin-top:10px">Institution Stamp</div></div></div></body></html>`;
 
       writePopoutAndPrint(win, `RingTrace STR ${ref}`, html);
     } catch (e) {
       console.error("STR generation error:", e);
       addToast?.("STR generation failed: " + ((e && e.message) || String(e)), "error");
-      try { win.close(); } catch (_) { /* */ }
+      try { win.close(); } catch (err) { void err; }
     }
   };
 
@@ -1689,7 +2325,7 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
       const vol = gd.txs.reduce((s, t) => s + (t.amount || 0), 0);
       const allFlagged = allFlaggedSet(pats);
       const flaggedTxs = gd.txs.filter(tx => allFlagged.has(tx.sender) || allFlagged.has(tx.receiver));
-      const graphData = captureSVG();
+      let graphData = null;
       const auditHtml = history?.length ? `<div class="pagebreak"></div><h2>Forensic Audit Trail</h2><table><thead><tr><th>Timestamp</th><th>Action</th><th>Chained Hash</th></tr></thead><tbody>${history.map(h=>`<tr><td style="white-space:nowrap">${new Date(h.ts).toLocaleString("en-KE")}</td><td>${escapeReportHtml(h.action)}</td><td style="font-family:monospace;font-size:7px;color:#6b7280">${h.hash?escapeReportHtml(h.hash.slice(0,24)):""}...</td></tr>`).join("")}</tbody></table>` : "";
 
       const sbg = { CRITICAL: "#fff1f2", HIGH: "#fffbeb", COLLUSION: "#faf5ff", VERIFIED: "#f0fdf4", CLEAN: "#f0fdf4", INFO: "#eef4fc" };
@@ -1709,32 +2345,71 @@ function ExportButton({svgRef,gd,pats,insights,onImportCase,addToast,minAmount,t
         return `<div class="fi" style="background:${bg};border-color:${bd}"><div class="fc" style="color:${txc}">${escapeReportHtml(lab)} · ${escapeReportHtml(i.code)}</div><div class="ft">${escapeReportHtml(i.title)}</div><div class="fd">${escapeReportHtml(i.detail)}</div><div class="fr">Regulatory: ${escapeReportHtml(i.regulatory)}</div><div class="fa">${actionsHtml}</div></div>`;
       }).join("");
 
-      const flaggedRowsPolice = flaggedTxs.slice(0, 250).map(tx => {
-        const f = [];
-        if (pats.cycles.has(tx.sender) || pats.cycles.has(tx.receiver)) f.push(`<span class="pill p1">CYCLE</span>`);
-        if (pats.scatterNodes?.has(tx.sender) || pats.scatterNodes?.has(tx.receiver)) f.push(`<span class="pill p1">SCATTER</span>`);
-        if (pats.collusionNodes?.has(tx.sender) || pats.collusionNodes?.has(tx.receiver)) f.push(`<span class="pill p4">COLLUSION</span>`);
-        if (pats.hubs.has(tx.sender) || pats.hubs.has(tx.receiver)) f.push(`<span class="pill p2">HUB</span>`);
-        if (pats.passthroughNodes?.has(tx.sender) || pats.passthroughNodes?.has(tx.receiver)) f.push(`<span class="pill p2">PIPE</span>`);
-        if (pats.velocityNodes.has(tx.sender) || pats.velocityNodes.has(tx.receiver)) f.push(`<span class="pill p3">VELOCITY</span>`);
-        if (pats.rt008Nodes?.has(tx.sender) || pats.rt008Nodes?.has(tx.receiver)) f.push(`<span class="pill p3">STRUCT</span>`);
-        if (pats.zScoreEscalations?.has(tx.sender) || pats.zScoreEscalations?.has(tx.receiver)) f.push(`<span class="pill p1">STAT-E</span>`);
-        return `<tr><td>${escapeReportHtml(tx.timestamp || "—")}</td><td><strong>${escapeReportHtml(tx.sender)}</strong></td><td><strong>${escapeReportHtml(tx.receiver)}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount || 0).toLocaleString()}</td><td>${escapeReportHtml(tx.channel || "—")}</td><td>${f.join("")}</td></tr>`;
-      }).join("");
+      // Separate direct evidence, related context, and statistical review rows.
+      const partitions = computeEvidencePartitions(gd, pats);
+      const directEdgeIndices = partitions.directEdgeIndices;
+      const edgeRuleIndex = partitions.edgeRuleIndex;
+      const directEvidenceEntries = partitions.directEvidenceEntries;
+      const relatedEntries = partitions.relatedEntries;
+      const statReviewEntries = partitions.statReviewEntries;
+      graphData = buildReportEvidenceGraphDataUri(gd, pats, partitions) || captureSVG();
+
+      const pillForRule = rule => {
+        const r = String(rule || "").toUpperCase();
+        if (r.includes("RT001_ADDITIONAL")) return `<span class="pill p1">DIRECT CYCLE · ADDITIONAL</span>`;
+        if (r.includes("RT001")) return `<span class="pill p1">DIRECT CYCLE</span>`;
+        if (r.includes("RT002")) return `<span class="pill p2">DIRECT HUB PROOF</span>`;
+        if (r.includes("RT003")) return `<span class="pill p3">DIRECT VELOCITY</span>`;
+        if (r.includes("RT004")) return `<span class="pill p4">DIRECT COLLUSION</span>`;
+        if (r.includes("RT005")) return `<span class="pill p2">DIRECT PIPE</span>`;
+        if (r.includes("RT006")) return `<span class="pill p1">DIRECT SCATTER</span>`;
+        if (r.includes("RT008")) return `<span class="pill p3">DIRECT STRUCT</span>`;
+        if (r.includes("RT009")) return `<span class="pill p1">DIRECT CASCADE</span>`;
+        if (r.includes("RT011") || r.includes("EDGE")) return `<span class="pill p4">DIRECT EDGE-RISK</span>`;
+        if (r.includes("STAT")) return `<span class="pill p2">STAT</span>`;
+        return `<span class="pill p2">DIRECT REVIEW</span>`;
+      };
+
+      const relatedFlagsForTx = tx => {
+        const flags = [];
+        if (pats.cycles?.has(tx.sender) || pats.cycles?.has(tx.receiver)) flags.push(`<span class="pill p2">INVOLVES RT-001 NODE</span>`);
+        if (pats.velocityNodes?.has(tx.sender) || pats.velocityNodes?.has(tx.receiver)) flags.push(`<span class="pill p2">INVOLVES RT-003 NODE</span>`);
+        if (pats.rt008Nodes?.has(tx.sender) || pats.rt008Nodes?.has(tx.receiver)) flags.push(`<span class="pill p2">INVOLVES RT-008 NODE</span>`);
+        if (pats.zScoreEscalations?.has(tx.sender) || pats.zScoreEscalations?.has(tx.receiver) || pats.zScoreAnomalies?.has(tx.sender) || pats.zScoreAnomalies?.has(tx.receiver)) flags.push(`<span class="pill p2">INVOLVES STAT NODE</span>`);
+        if (flags.length === 0) flags.push(`<span class="pill p2">RELATED ONLY</span>`);
+        return flags;
+      };
+
+      const renderTxRow = ({ tx, i }, mode = "direct") => {
+        const f = mode === "direct"
+          ? [...(edgeRuleIndex.get(i) || new Set(["DIRECT"]))].map(pillForRule)
+          : relatedFlagsForTx(tx);
+        return `<tr><td style="font-family:monospace">#${i + 1}</td><td>${escapeReportHtml(tx.timestamp || "—")}</td><td><strong>${escapeReportHtml(tx.sender)}</strong></td><td><strong>${escapeReportHtml(tx.receiver)}</strong></td><td style="text-align:right;font-family:monospace">${(tx.amount || 0).toLocaleString()}</td><td>${escapeReportHtml(tx.channel || "—")}</td><td>${f.join("")}</td></tr>`;
+      };
+
+      const directRowsHtml = directEvidenceEntries.slice(0, 75).map(e => renderTxRow(e, "direct")).join("");
+      const relatedRowsHtml = relatedEntries.slice(0, 25).map(e => renderTxRow(e, "related")).join("");
 
       const graphHtml = graphData ? `<div class="pagebreak"></div><h2>Network Graph</h2><img class="graph" src="${graphData}" alt="Network graph"/>` : "";
-      const flaggedBlock =
-        flaggedTxs.length > 0
-          ? `<div class="pagebreak"></div><h2>Flagged Transactions (${flaggedTxs.length})</h2><table><thead><tr><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Flags</th></tr></thead><tbody>${flaggedRowsPolice}${flaggedTxs.length > 250 ? `<tr><td colspan="6" style="text-align:center;color:#6b7280;font-style:italic">… ${flaggedTxs.length - 250} more — export CSV for full data</td></tr>` : ""}</tbody></table>`
-          : "";
+      let flaggedBlock = "";
+      if (directEvidenceEntries.length > 0) {
+          flaggedBlock += `<div class="pagebreak"></div><h2>Direct Evidence Transactions (${directEvidenceEntries.length})</h2><p style="font-size:10px;color:#374151;margin-bottom:8px;">Rows explicitly referenced by detector edge lineage. Repeated sender/receiver/amount values are shown with source row numbers so true duplicate rows can be distinguished from repeated transactions.</p><table><thead><tr><th>Row</th><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Evidence Role</th></tr></thead><tbody>${directRowsHtml}${directEvidenceEntries.length > 75 ? `<tr><td colspan="7" style="text-align:center;color:#6b7280;font-style:italic">… ${directEvidenceEntries.length - 75} more direct-evidence rows — export CSV for full data</td></tr>` : ""}</tbody></table>`;
+      }
+      if (relatedEntries.length > 0) {
+          flaggedBlock += `<div class="pagebreak"></div><h2>Context Transactions (${relatedEntries.length})</h2><p style="font-size:10px;color:#374151;margin-bottom:8px;">Non-evidence rows involving flagged accounts. These rows are context only. PDF shows top 25 only; export CSV for full context.</p><table><thead><tr><th>Row</th><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Context Role</th></tr></thead><tbody>${relatedRowsHtml}${relatedEntries.length > 25 ? `<tr><td colspan="7" style="text-align:center;color:#6b7280;font-style:italic">… ${relatedEntries.length - 25} more context rows — export CSV for full related-context data</td></tr>` : ""}</tbody></table>`;
+      }
+      if (statReviewEntries.length > 0) {
+          const statRowsHtml = statReviewEntries.slice(0, 25).map(e => renderTxRow(e, "related")).join("");
+          flaggedBlock += `<div class="pagebreak"></div><h2>Statistical Watchlist Rows (${statReviewEntries.length})</h2><p style="font-size:10px;color:#374151;margin-bottom:8px;">Rows involving capped statistical-watchlist nodes. These are triage context, not deterministic fraud evidence. PDF shows top 25 only; export CSV for full review.</p><table><thead><tr><th>Row</th><th>Timestamp</th><th>Sender</th><th>Receiver</th><th>Amount (KES)</th><th>Channel</th><th>Review Role</th></tr></thead><tbody>${statRowsHtml}${statReviewEntries.length > 25 ? `<tr><td colspan="7" style="text-align:center;color:#6b7280;font-style:italic">… ${statReviewEntries.length - 25} more statistical-review rows — export CSV for full review data</td></tr>` : ""}</tbody></table>`;
+      }
 
-      const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>RingTrace Report</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#111;background:#fff;padding:18mm}h1{font-size:24px;font-weight:900;letter-spacing:.1em;color:#0f172a;font-family:Arial}h2{font-size:13px;font-weight:700;color:#1e293b;margin:16px 0 7px;border-bottom:1.5px solid #e2e8f0;padding-bottom:3px;text-transform:uppercase;letter-spacing:.05em}.hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px;padding-bottom:12px;border-bottom:2px solid #0f172a}.meta{font-size:10px;color:#6b7280;line-height:1.9}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:9px 11px}.stl{font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:#94a3b8;margin-bottom:2px}.stv{font-size:17px;font-weight:700;font-family:monospace;color:#0f172a}.ring{width:52px;height:52px;border-radius:50%;border:3px solid ${rc};display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:${rc};float:right;margin-left:10px}.fi{margin-bottom:10px;padding:9px 11px;border-radius:5px;border-left:4px solid}.fc{font-size:8px;letter-spacing:.12em;text-transform:uppercase;font-weight:700;margin-bottom:3px}.ft{font-size:12px;font-weight:700;margin-bottom:4px}.fd{font-size:10px;line-height:1.6;color:#374151;margin-bottom:5px}.fr{font-size:9px;color:#6b7280;font-style:italic;margin-bottom:4px}.fa{font-size:9px;color:#374151;line-height:1.7}table{width:100%;border-collapse:collapse;font-size:9.5px}th{background:#0f172a;color:#fff;padding:5px 7px;text-align:left;font-size:8px;letter-spacing:.07em;text-transform:uppercase}td{padding:4px 7px;border:1px solid #f1f5f9}tr:nth-child(even)td{background:#f8fafc}.pill{display:inline-block;padding:1px 5px;border-radius:3px;font-size:8px;font-weight:700;margin:1px}.p1{background:#fee2e2;color:#991b1b}.p2{background:#fef3c7;color:#92400e}.p3{background:#dbeafe;color:#1e40af}.p4{background:#f3e8ff;color:#6b21a8}.disc{margin-top:18px;padding:9px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;font-size:8px;color:#6b7280;line-height:1.6}.hash{font-family:monospace;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}.pagebreak{break-before:page;page-break-before:always}.graph{width:100%;border:1px solid #e2e8f0;border-radius:6px;background:#fff}@media print{body{padding:8mm};@page{size:A4;margin:10mm}}</style></head><body><div class="hdr"><div><div style="font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:#64748b;margin-bottom:3px">CONFIDENTIAL — AUTHORISED USE ONLY</div><h1>△ RINGTRACE</h1><div style="font-size:11px;color:#64748b;margin-top:2px">Transaction Intelligence &amp; Fraud Visualization</div></div><div style="text-align:right"><div class="ring">${score}</div><div class="meta"><div><strong>Analyst:</strong> ${analystName}</div>${caseIdStr}<div><strong>Generated:</strong> ${escapeReportHtml(now)}</div><div><strong>Risk Level:</strong> <span style="font-weight:700;color:${rc}">${escapeReportHtml(rl)}</span></div><div><strong>Analysis Fingerprint:</strong> <span class="hash">${escapeReportHtml(hashDisplay)}</span></div><div><strong>Processing:</strong> 100% Local (ODPC)</div></div></div></div><h2>Transaction Summary</h2><div class="stats"><div class="stat"><div class="stl">Transactions</div><div class="stv">${gd.txs.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Accounts</div><div class="stv">${gd.nodes.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Volume</div><div class="stv">KES ${(vol/1000).toFixed(0)}K</div></div><div class="stat"><div class="stl">Flagged</div><div class="stv" style="color:${allFlagged.size>0?"#dc2626":"#16a34a"}">${allFlagged.size}</div></div></div>${graphHtml}<div class="pagebreak"></div><h2>Forensic Findings</h2>${forensicHtml}${flaggedBlock}${verifiedPoliceHtml}${auditHtml}<div class="disc"><strong>DISCLAIMER:</strong> RingTrace findings are statistical anomalies from automated graph analysis and do not constitute legal proof. Analysis Fingerprint <span class="hash">${escapeReportHtml(hashDisplay)}</span> uniquely identifies this processed dataset. Refer to CBK FRC at frc.go.ke for STR/CTR procedures.</div></body></html>`;
+      const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>RingTrace Report</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#111;background:#fff;padding:18mm}h1{font-size:24px;font-weight:900;letter-spacing:.1em;color:#0f172a;font-family:Arial}h2{font-size:13px;font-weight:700;color:#1e293b;margin:16px 0 7px;border-bottom:1.5px solid #e2e8f0;padding-bottom:3px;text-transform:uppercase;letter-spacing:.05em}.hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px;padding-bottom:12px;border-bottom:2px solid #0f172a}.meta{font-size:10px;color:#6b7280;line-height:1.9}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:9px 11px}.stl{font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:#94a3b8;margin-bottom:2px}.stv{font-size:17px;font-weight:700;font-family:monospace;color:#0f172a}.ring{width:52px;height:52px;border-radius:50%;border:3px solid ${rc};display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:${rc};float:right;margin-left:10px}.fi{margin-bottom:10px;padding:9px 11px;border-radius:5px;border-left:4px solid}.fc{font-size:8px;letter-spacing:.12em;text-transform:uppercase;font-weight:700;margin-bottom:3px}.ft{font-size:12px;font-weight:700;margin-bottom:4px}.fd{font-size:10px;line-height:1.6;color:#374151;margin-bottom:5px}.fr{font-size:9px;color:#6b7280;font-style:italic;margin-bottom:4px}.fa{font-size:9px;color:#374151;line-height:1.7}table{width:100%;border-collapse:collapse;font-size:9.5px}th{background:#0f172a;color:#fff;padding:5px 7px;text-align:left;font-size:8px;letter-spacing:.07em;text-transform:uppercase}td{padding:4px 7px;border:1px solid #f1f5f9}tr:nth-child(even)td{background:#f8fafc}.pill{display:inline-block;padding:1px 5px;border-radius:3px;font-size:8px;font-weight:700;margin:1px}.p1{background:#fee2e2;color:#991b1b}.p2{background:#fef3c7;color:#92400e}.p3{background:#dbeafe;color:#1e40af}.p4{background:#f3e8ff;color:#6b21a8}.disc{margin-top:18px;padding:9px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;font-size:8px;color:#6b7280;line-height:1.6}.hash{font-family:monospace;background:#f0f0f0;padding:2px 6px;border:1px solid #ccc;border-radius:3px}.pagebreak{break-before:page;page-break-before:always}.graph{width:100%;border:1px solid #e2e8f0;border-radius:6px;background:#fff}@media print{body{padding:8mm};@page{size:A4;margin:10mm}}</style></head><body><div class="hdr"><div><div style="font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:#64748b;margin-bottom:3px">CONFIDENTIAL — AUTHORISED USE ONLY</div><h1>△ RINGTRACE</h1><div style="font-size:11px;color:#64748b;margin-top:2px">Transaction Intelligence &amp; Fraud Visualization</div></div><div style="text-align:right"><div class="ring">${score}</div><div class="meta"><div><strong>Analyst:</strong> ${analystName}</div>${caseIdStr}<div><strong>Generated:</strong> ${escapeReportHtml(now)}</div><div><strong>Risk Level:</strong> <span style="font-weight:700;color:${rc}">${escapeReportHtml(rl)}</span></div><div><strong>Analysis Fingerprint:</strong> <span class="hash">${escapeReportHtml(hashDisplay)}</span></div><div><strong>Processing:</strong> 100% Local (ODPC)</div></div></div></div><h2>Transaction Summary</h2><div class="stats"><div class="stat"><div class="stl">Transactions</div><div class="stv">${gd.txs.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Accounts</div><div class="stv">${gd.nodes.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Volume</div><div class="stv">KES ${(vol/1000).toFixed(0)}K</div></div><div class="stat"><div class="stl">Flagged Accounts</div><div class="stv" style="color:${allFlagged.size>0?"#dc2626":"#16a34a"}">${allFlagged.size}</div></div><div class="stat"><div class="stl">Direct Evidence Txns</div><div class="stv">${directEvidenceEntries.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Related Context Txns</div><div class="stv">${relatedEntries.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Stat Watchlist Rows</div><div class="stv">${statReviewEntries.length.toLocaleString()}</div></div><div class="stat"><div class="stl">Case Risk</div><div class="stv" style="color:${rc}">${escapeReportHtml(rl)}</div></div></div>${graphHtml}<div class="pagebreak"></div><h2>Forensic Findings</h2>${forensicHtml}${flaggedBlock}${verifiedPoliceHtml}${auditHtml}<div class="disc"><strong>DISCLAIMER:</strong> RingTrace findings are statistical anomalies from automated graph analysis and do not constitute legal proof. Analysis Fingerprint <span class="hash">${escapeReportHtml(hashDisplay)}</span> uniquely identifies this processed dataset. Refer to CBK FRC at frc.go.ke for STR/CTR procedures.</div></body></html>`;
 
       writePopoutAndPrint(win, `RingTrace Report ${hashDisplay}`, html);
     } catch (e) {
       console.error("Police report generation error:", e);
       addToast?.("Police report failed: " + ((e && e.message) || String(e)), "error");
-      try { win.close(); } catch (_) { /* */ }
+      try { win.close(); } catch (err) { void err; }
     }
   };
 
@@ -1873,6 +2548,247 @@ function Toast({messages,onDismiss}){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// COMPONENT: NodeInspector
+// ═══════════════════════════════════════════════════════════════════════════════
+function NodeInspector({ sel, pats, selTxs, edges = [], onClose, annotations, onAnnotate }) {
+  const [tab, setTab] = useState("summary");
+  const [noteText, setNoteText] = useState(annotations?.[sel.id] || "");
+  const [expandedRule, setExpandedRule] = useState(null);
+
+  // O(1) edge lookup by index — used by the Evidence Lineage tab to retrieve
+  // the actual source transaction for each edgeIndex in a rule's evidence list.
+  const edgeByIdx = useMemo(() => {
+    const m = new Map();
+    edges.forEach(e => { if (e.idx != null) m.set(e.idx, e); });
+    return m;
+  }, [edges]);
+  
+  const statusColor = pats.verifiedHubs?.has(sel.id) ? "#10b981" : 
+                      pats.scatterNodes?.has(sel.id) || pats.cycles.has(sel.id) || pats.rt008Nodes?.has(sel.id) || pats.zScoreEscalations?.has(sel.id) ? "#f87171" :
+                      pats.collusionNodes?.has(sel.id) ? "#a855f7" :
+                      pats.hubs.has(sel.id) || pats.passthroughNodes?.has(sel.id) || pats.denseNodes?.has(sel.id) ? "#f59e0b" :
+                      pats.velocityNodes.has(sel.id) ? "#06b6d4" :
+                      pats.zScoreAnomalies?.has(sel.id) ? "#fcd34d" : "var(--tx2)";
+                      
+  const statusText = pats.verifiedHubs?.has(sel.id) ? "🟢 VERIFIED ENTITY" :
+                     pats.scatterNodes?.has(sel.id) ? "🚨 ATO SCATTER" :
+                     pats.rt008Nodes?.has(sel.id) ? "🚨 RT-008 AGGREGATE" :
+                     pats.passthroughNodes?.has(sel.id) ? "⚠ PASS-THROUGH" :
+                     pats.collusionNodes?.has(sel.id) ? "◈ COLLUSION" :
+                     pats.cycles.has(sel.id) ? "⚠ IN CYCLE" :
+                     pats.denseNodes?.has(sel.id) ? "⚠ IN COMMUNITY" :
+                     pats.hubs.has(sel.id) ? "⚠ HUB NODE" :
+                     pats.rt010Nodes?.has(sel.id) ? "⬡ BRIDGE NODE" :
+                     pats.zScoreEscalations?.has(sel.id) ? "🚨 Z-ESCALATED" :
+                     pats.velocityNodes.has(sel.id) ? "⚡ VELOCITY" :
+                     pats.zScoreAnomalies?.has(sel.id) ? "⚠ Z-ANOMALY" : "✓ CLEAN";
+
+  const trace = pats.results ? pats.results[sel.id] : null;
+  const tabStyle = (t) => ({flex:1,padding:"5px 0",fontSize:8,background:tab===t?"rgba(0,212,255,.12)":"var(--bg-inp)",color:tab===t?"#00d4ff":"var(--tx3)",border:"none",cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.08em",fontWeight:tab===t?700:500,transition:"all .15s"});
+
+  return (
+    <div className="rt-card" style={{position:"absolute",top:14,right:14,background:"rgba(5,13,28,.96)",border:"1px solid var(--b1)",borderRadius:8,padding:"12px 14px",minWidth:280,maxWidth:320,backdropFilter:"blur(12px)",boxShadow:`0 0 20px ${nS(sel,pats)}22`,maxHeight:"90vh",overflowY:"auto"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:8}}>
+        <div>
+          <div style={{fontSize:12,fontWeight:700,color:nS(sel,pats),fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.04em"}}>{sel.id}</div>
+          <div style={{fontSize:9,color:statusColor,marginTop:2}}>{statusText}</div>
+        </div>
+        <button onClick={onClose} style={{background:"none",border:"none",color:"var(--tx3)",fontSize:16,cursor:"pointer",padding:0,lineHeight:0.8}}>×</button>
+      </div>
+      
+      {/* Quick stats row */}
+      <div style={{display:"flex",gap:8,marginBottom:8}}>
+        {[["IN",sel.inDeg,"#06b6d4"],["OUT",sel.outDeg,"#f59e0b"],["TXS",selTxs.length,"var(--tx1)"]].map(([k,v,c])=>(
+          <div key={k} style={{flex:1,background:"rgba(0,0,0,.2)",borderRadius:4,padding:"4px 6px",textAlign:"center"}}>
+            <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.12em",fontFamily:"'Rajdhani',sans-serif"}}>{k}</div>
+            <div style={{fontSize:11,color:c,fontFamily:"'JetBrains Mono',monospace",fontWeight:700}}>{v}</div>
+          </div>
+        ))}
+      </div>
+
+      {pats.verifiedHubs?.has(sel.id)&&(
+        <div style={{marginBottom:8,padding:"5px 8px",background:"rgba(16,185,129,.08)",border:"1px solid rgba(16,185,129,.2)",borderRadius:5,fontSize:9,color:"#6ee7b7",lineHeight:1.5}}>
+          Trusted Entity — exempted from RT-002 scoring.
+        </div>
+      )}
+
+      {/* Cycle ring detail — shows which specific rings this node participates in */}
+      {pats.cycles.has(sel.id) && (pats.cycleInstances||[]).length > 0 && (() => {
+        const myRings = (pats.cycleInstances||[]).filter(c => c.nodes.includes(sel.id));
+        if (!myRings.length) return null;
+        return (
+          <div style={{marginBottom:8,padding:"7px 9px",background:"rgba(239,68,68,.08)",border:"1px solid rgba(239,68,68,.25)",borderRadius:5}}>
+            <div style={{fontSize:7,color:"#ef4444",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",marginBottom:5}}>
+              RING MEMBERSHIP — {myRings.length} CONFIRMED CYCLE{myRings.length>1?"S":""}
+            </div>
+            {myRings.slice(0,3).map((ring, i) => (
+              <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:i<myRings.length-1?4:0}}>
+                <div style={{fontSize:9,color:"#fca5a5",fontFamily:"'JetBrains Mono',monospace"}}>
+                  Ring #{i+1}: {ring.hopCount} accounts
+                </div>
+                <div style={{fontSize:8,background:"rgba(239,68,68,.15)",border:"1px solid rgba(239,68,68,.3)",borderRadius:3,padding:"1px 5px",color:"#ef4444",fontFamily:"'JetBrains Mono',monospace",fontWeight:700}}>
+                  {Math.round((ring.conf||0)*100)}% conf
+                </div>
+              </div>
+            ))}
+            {myRings.length > 3 && <div style={{fontSize:8,color:"var(--tx3)",marginTop:3}}>+{myRings.length-3} more rings…</div>}
+          </div>
+        );
+      })()}
+
+      {/* Progressive Disclosure Tabs */}
+      {trace && trace.severity !== "CLEAN" && (
+        <div style={{marginTop:4}}>
+          <div style={{display:"flex",borderRadius:4,overflow:"hidden",border:"1px solid var(--b1)",marginBottom:8}}>
+            <button onClick={()=>setTab("summary")} style={tabStyle("summary")}>SUMMARY</button>
+            <button onClick={()=>setTab("narrative")} style={tabStyle("narrative")}>NARRATIVE</button>
+            <button onClick={()=>setTab("evidence")} style={tabStyle("evidence")}>EVIDENCE</button>
+          </div>
+
+          {/* TAB 1: SUMMARY — Executive brief + behavioral profile */}
+          {tab === "summary" && (
+            <div style={{animation:"rt-glow-in 0.2s ease both"}}>
+              <div style={{background:"rgba(0,0,0,0.2)",border:"1px solid var(--b1)",borderRadius:5,padding:"8px 10px",marginBottom:6}}>
+                <div style={{fontSize:10,color:"var(--cyan)",fontWeight:700,fontFamily:"'JetBrains Mono',monospace",marginBottom:4}}>{trace.severity} RISK — {Math.round(trace.certainty*100)}%</div>
+                <div style={{fontSize:10,color:"var(--tx1)",lineHeight:1.5}}>{trace.executiveSummary || trace.verdictSentence}</div>
+              </div>
+              {trace.behavioralProfile && (
+                <div style={{fontSize:9,color:"var(--tx3)",marginBottom:6}}>
+                  Archetype: <strong style={{color:"var(--tx2)"}}>{trace.behavioralProfile.archetype}</strong> ({(trace.behavioralProfile.archetypeConfidence * 100).toFixed(0)}%)
+                  {trace.behavioralProfile.isTemporalMutant && <span style={{color:"#f59e0b"}}> · MUTANT</span>}
+                </div>
+              )}
+              {trace.topEvidence && trace.topEvidence.length > 0 && (
+                <div style={{marginTop:4}}>
+                  <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>TOP SIGNALS</div>
+                  {trace.topEvidence.map((e,i) => (
+                    <div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:9,color:"var(--tx2)",marginBottom:3}}>
+                      <span style={{color:"var(--cyan)",fontFamily:"'JetBrains Mono',monospace"}}>{e.rule}</span>
+                      <span style={{color:e.adjustedScore>=0.7?"#10b981":"var(--amber)",fontFamily:"'JetBrains Mono',monospace"}}>{(e.adjustedScore*100).toFixed(0)}%</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {trace.corroborationScore > 0 && (
+                <div style={{marginTop:6,fontSize:9,color:"var(--tx3)",padding:"5px 8px",background:"rgba(168,85,247,.06)",border:"1px solid rgba(168,85,247,.15)",borderRadius:4}}>
+                  Corroboration: <span style={{color:"var(--purple)"}}>{(trace.corroborationScore*100).toFixed(0)}%</span> — {trace.corroborationExplanation || "Independent overlapping signals"}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: NARRATIVE — Chronological story for prosecutors */}
+          {tab === "narrative" && (
+            <div style={{animation:"rt-glow-in 0.2s ease both"}}>
+              <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",marginBottom:6}}>CHRONOLOGICAL NARRATIVE</div>
+              {trace.chronology && trace.chronology.length > 0 ? (
+                <div style={{position:"relative",paddingLeft:14}}>
+                  <div style={{position:"absolute",left:4,top:4,bottom:4,width:1,background:"var(--b2)"}}/>
+                  {trace.chronology.map((step, i) => (
+                    <div key={i} style={{position:"relative",marginBottom:8,paddingLeft:6}}>
+                      <div style={{position:"absolute",left:-13,top:4,width:7,height:7,borderRadius:"50%",background:i===0?"#00d4ff":i===trace.chronology.length-1?"#ef4444":"var(--b2)",border:"1px solid var(--b1)"}}/>
+                      <div style={{fontSize:8,color:"var(--tx3)",fontFamily:"'JetBrains Mono',monospace",marginBottom:2}}>
+                        {new Date(step.ts).toLocaleString()}
+                      </div>
+                      <div style={{fontSize:10,color:"var(--tx1)",lineHeight:1.45}}>{step.sentence}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{fontSize:9,color:"var(--tx3)",padding:"12px 8px",textAlign:"center",background:"rgba(0,0,0,.15)",borderRadius:4}}>
+                  No timestamped edge data available for this trace. Upload data with HH:MM:SS precision for full narrative.
+                </div>
+              )}
+              {/* Detailed narrative paragraph */}
+              <div style={{marginTop:8,padding:"6px 8px",background:"rgba(0,0,0,.2)",borderRadius:4,border:"1px solid var(--b0)"}}>
+                <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.12em",fontFamily:"'Rajdhani',sans-serif",marginBottom:3}}>ANALYST NARRATIVE</div>
+                <div style={{fontSize:9,color:"var(--tx2)",lineHeight:1.5}}>{trace.narrative}</div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: EVIDENCE — Per-rule source transactions (evidence lineage) */}
+          {tab === "evidence" && (
+            <div style={{animation:"rt-glow-in 0.2s ease both"}}>
+              <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",marginBottom:6}}>EVIDENCE LINEAGE</div>
+              {trace.ruleAnalysis && trace.ruleAnalysis.map((ra, i) => (
+                <div key={i} style={{background:"rgba(0,0,0,0.2)",border:"1px solid var(--b1)",borderRadius:5,padding:"7px 9px",marginBottom:5}}>
+                  <div onClick={()=>setExpandedRule(expandedRule===i?null:i)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer"}}>
+                    <span style={{fontSize:10,color:ra.confidence<0?"var(--tx3)":"var(--cyan)",fontWeight:700,fontFamily:"'JetBrains Mono',monospace"}}>{ra.rule}</span>
+                    <div style={{display:"flex",alignItems:"center",gap:6}}>
+                      <span style={{fontSize:9,color:ra.adjustedScore>=0.7?"#10b981":"var(--amber)",fontFamily:"'JetBrains Mono',monospace"}}>{(ra.adjustedScore*100).toFixed(0)}%</span>
+                      <span style={{fontSize:8,color:"var(--tx3)"}}>{expandedRule===i?"▾":"▸"}</span>
+                    </div>
+                  </div>
+                  <div style={{fontSize:9,color:"var(--tx2)",lineHeight:1.4,marginTop:3}}>{ra.explanation}</div>
+                  {/* Expandable source transactions */}
+                  {expandedRule === i && ra.edgeIndices && ra.edgeIndices.length > 0 && (
+                    <div style={{marginTop:6,paddingTop:6,borderTop:"1px solid var(--b0)"}}>
+                      <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.12em",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>📋 SOURCE TRANSACTIONS</div>
+                      {ra.edgeIndices.slice(0, 8).map((idx, j) => {
+                        const edge = edgeByIdx.get(idx);
+                        if (!edge) return (
+                          <div key={j} style={{fontSize:8,color:"var(--tx3)",fontFamily:"'JetBrains Mono',monospace",marginBottom:2,padding:"2px 4px"}}>
+                            Row #{idx+1} — index not found
+                          </div>
+                        );
+                        return (
+                          <div key={j} style={{marginBottom:5,padding:"4px 6px",background:"rgba(0,212,255,.04)",border:"1px solid var(--b0)",borderRadius:3}}>
+                            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:2}}>
+                              <span style={{fontSize:7,color:"var(--tx3)",fontFamily:"'JetBrains Mono',monospace"}}>CSV row #{idx+1}</span>
+                              <span style={{fontSize:9,fontFamily:"'JetBrains Mono',monospace",fontWeight:700,color:"var(--tx1)"}}>KES {(edge.amount||0).toLocaleString()}</span>
+                            </div>
+                            <div style={{display:"flex",alignItems:"center",gap:4,fontSize:8,fontFamily:"'JetBrains Mono',monospace"}}>
+                              <span style={{color:"#06b6d4",overflow:"hidden",textOverflow:"ellipsis",maxWidth:"38%"}}>{edge.source}</span>
+                              <span style={{color:"var(--tx3)",flexShrink:0}}>→</span>
+                              <span style={{color:"#f59e0b",overflow:"hidden",textOverflow:"ellipsis",maxWidth:"38%"}}>{edge.target}</span>
+                            </div>
+                            {edge.ts && <div style={{fontSize:7,color:"var(--tx3)",marginTop:2,fontFamily:"'JetBrains Mono',monospace"}}>{new Date(edge.ts).toISOString()}</div>}
+                          </div>
+                        );
+                      })}
+                      {ra.edgeIndices.length > 8 && <div style={{fontSize:8,color:"var(--tx3)",marginTop:2}}>+{ra.edgeIndices.length-8} more rows in full export</div>}
+                    </div>
+                  )}
+                </div>
+              ))}
+              {/* Suppressed rules */}
+              {trace.suppressedAlerts && trace.suppressedAlerts.length > 0 && (
+                <div style={{marginTop:6}}>
+                  <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.12em",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>SUPPRESSED DETECTIONS</div>
+                  {trace.suppressedAlerts.map((s, i) => (
+                    <div key={i} style={{fontSize:9,color:"var(--tx3)",marginBottom:3,fontStyle:"italic"}}>
+                      {s.rule.toUpperCase()}: {s.reason}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Recent activity (always visible) */}
+      {selTxs.length>0&&<>
+        <div style={{borderTop:"1px solid var(--b0)",marginTop:8,paddingTop:7,fontSize:7,color:"var(--tx3)",marginBottom:5,letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif"}}>RECENT ACTIVITY</div>
+        {selTxs.slice(0,4).map((tx,i)=>(
+          <div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:9,color:"var(--tx2)",marginBottom:4,fontFamily:"'JetBrains Mono',monospace"}}>
+            <span style={{color:tx.sender===sel.id?"#ef4444":"#06b6d4"}}>{tx.sender===sel.id?"↑":"↓"} {tx.sender===sel.id?tx.receiver:tx.sender}</span>
+            <span style={{color:"var(--tx1)"}}>KES {(tx.amount||0).toLocaleString()}</span>
+          </div>
+        ))}
+      </>}
+
+      {/* Analyst note */}
+      <div style={{borderTop:"1px solid var(--b0)",marginTop:8,paddingTop:7}}>
+        <div style={{fontSize:7,color:"var(--tx3)",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",marginBottom:4}}>📝 ANALYST NOTE</div>
+        <textarea value={noteText} onChange={e=>{setNoteText(e.target.value);onAnnotate?.(sel.id,e.target.value);}} placeholder="Add investigation notes..." style={{width:"100%",background:"var(--bg-inp)",border:"1px solid var(--b1)",borderRadius:4,padding:"6px 8px",color:"var(--tx1)",fontSize:10,fontFamily:"'JetBrains Mono',monospace",resize:"vertical",minHeight:40,outline:"none"}}/>
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // MAIN APP 
 // ═══════════════════════════════════════════════════════════════════════════════
 export default function RingTrace(){
@@ -1886,11 +2802,12 @@ export default function RingTrace(){
   const[wizardData,setWizardData]=useState(null);
   const[fullscreen,setFullscreen]=useState(false);
   const[sniperMode,setSniperMode]=useState(false);
+  const[graphError,setGraphError]=useState(null);
   const[ingestStats,setIngestStats]=useState(null);
   const[logExpanded,setLogExpanded]=useState(false);
   
   const[engineConfig,setEngineConfig]=useState({
-    RT003_VELOCITY_WINDOW_MS: 300000,
+    RT003_WINDOWS: cloneRt003Windows("standard"),
     RT006_SCATTER_LUMP: 500000,
     RT008_30_DAY_MIN_VOL: 800000,
     STAT_Z_THRESHOLD: 3.0
@@ -1912,12 +2829,18 @@ export default function RingTrace(){
   const[investigator,setInvestigator]=useState(null);
   const[showSetup,setShowSetup]=useState(true);
 
+  // Investigation Session — unified in-memory state for workflow continuity
+  const[simulation,setSimulation]=useState(null); // { type: 'trusted'|'removed', nodeId, originalPats, originalInsights }
+  const[ctxMenu,setCtxMenu]=useState(null); // { x, y, node } — right-click context menu
+  const[annotations,setAnnotations]=useState({}); // nodeId -> string (analyst notes)
+
   const minAmountRef=useRef(1000);
   const rawCsvRef=useRef(null);
   const sniperAutoRef=useRef(false);
   const uboMapRef=useRef(null);
   const svgRef=useRef(null),linkRef=useRef(null),nodeRef=useRef(null);
   const lastHashRef=useRef("GENESIS");
+  const applyAnalysisRef=useRef(null);
 
   useLayoutEffect(()=>{
     uboMapRef.current=uboMap;
@@ -1944,7 +2867,8 @@ export default function RingTrace(){
         setHistory(p => [...p, { ts, action: desc, hash }]);
       })
       .catch(() => {
-        const fallback = "H-" + Math.random().toString(36).slice(2);
+        // Fail closed for forensic audit hash integrity; never use random hashes.
+        const fallback = "HASH_UNAVAILABLE_SECURE_CONTEXT_REQUIRED";
         lastHashRef.current = fallback;
         setHistory(p => [...p, { ts, action: desc, hash: fallback }]);
       });
@@ -1979,15 +2903,54 @@ export default function RingTrace(){
 
   const yieldUI=()=>new Promise(r=>setTimeout(r,0));
 
+  // ── What-If Simulation Handlers ──
+  const simulateAsTrusted = useCallback((nodeId) => {
+    if (!gd || !rawCsvRef.current) return;
+    setSimulation({ type: 'trusted', nodeId, originalPats: pats, originalInsights: insights, originalGd: gd });
+    const newTrusted = new Set([...trustedEntities, nodeId]);
+    addToast(`🛡️ SIMULATION: ${nodeId} marked as trusted. Re-analyzing...`, "warning");
+    logAction(`What-If: Simulated ${nodeId} as trusted entity`);
+    // Re-run the analysis pipeline with this node trusted
+    const { txs: rawTxs } = normalizeCSV(rawCsvRef.current, minAmountRef.current);
+    const resolved = resolveTransactions(rawTxs, uboMapRef.current);
+    applyAnalysisRef.current?.(resolved.resolvedTxs, newTrusted);
+    setCtxMenu(null);
+  }, [gd, pats, insights, trustedEntities, addToast, logAction]);
+
+  const simulateRemoval = useCallback((nodeId) => {
+    if (!gd || !rawCsvRef.current) return;
+    setSimulation({ type: 'removed', nodeId, originalPats: pats, originalInsights: insights, originalGd: gd });
+    addToast(`❌ SIMULATION: ${nodeId} removed from network. Re-analyzing...`, "warning");
+    logAction(`What-If: Simulated removal of ${nodeId}`);
+    // Filter out all transactions involving this node and re-run
+    const { txs: rawTxs } = normalizeCSV(rawCsvRef.current, minAmountRef.current);
+    const resolved = resolveTransactions(rawTxs, uboMapRef.current);
+    const filtered = resolved.resolvedTxs.filter(t => t.sender !== nodeId && t.receiver !== nodeId);
+    applyAnalysisRef.current?.(filtered, trustedEntities);
+    setCtxMenu(null);
+  }, [gd, pats, insights, trustedEntities, addToast, logAction]);
+
+  const dismissSimulation = useCallback(() => {
+    if (!simulation) return;
+    setPats(simulation.originalPats);
+    setInsights(simulation.originalInsights);
+    if (simulation.originalGd) setGd(simulation.originalGd);
+    setSimulation(null);
+    addToast("Simulation dismissed. Original analysis restored.", "warning");
+    logAction("Dismissed simulation — restored original results");
+  }, [simulation, addToast, logAction]);
+
   // ── Web Worker Handshake ──
   const applyAnalysis = useCallback((txs, te = new Set()) => {
     setProcessing(true);
     
     // We instantiate the background worker safely across potential sub-paths
-    const worker = new Worker('/graphWorker.js');
+    const workerBaseUrl = (import.meta.env?.BASE_URL || '/').replace(/\/?$/, '/');
+    const worker = new Worker(`${workerBaseUrl}graphWorker.js?v=rt-6.6.1`);
     
     worker.onmessage = (e) => {
       const data = e.data;
+      if (data?.__progress) return;
       if (data?.__error) {
         addToast(data.message || "Graph analysis failed.", "error");
         setProcessing(false);
@@ -2002,27 +2965,7 @@ export default function RingTrace(){
         return;
       }
 
-      const reconstructedPats = {
-        hubs: new Set(rawPats.hubs),
-        verifiedHubs: new Set(rawPats.verifiedHubs),
-        velocityNodes: new Set(rawPats.velocityNodes),
-        velocityPairs: rawPats.velocityPairs,
-        cycles: new Set(rawPats.cycles),
-        collusionNodes: new Set(rawPats.collusionNodes),
-        passthroughNodes: new Set(rawPats.passthroughNodes),
-        scatterNodes: new Set(rawPats.scatterNodes),
-        denseCommunities: rawPats.denseCommunities,
-        denseNodes: new Set(rawPats.denseNodes),
-        rt008Pairs: rawPats.rt008Pairs,
-        rt008Nodes: new Set(rawPats.rt008Nodes),
-        zScoreAnomalies: new Set(rawPats.zScoreAnomalies),
-        zScoreEscalations: new Set(rawPats.zScoreEscalations),
-        hasSufficientVariance: rawPats.hasSufficientVariance,
-        statMeta: rawPats.statMeta,
-        hasPreciseTime: rawPats.hasPreciseTime,
-        ENGINE_VERSION: rawPats.ENGINE_VERSION,
-        RULESET_SHA256: rawPats.RULESET_SHA256
-      };
+      const reconstructedPats = normalizePatsContract(rawPats);
 
       const ins = buildInsights(reconstructedPats, nodes, edges, txs);
 
@@ -2054,7 +2997,8 @@ export default function RingTrace(){
       trustedEntitiesArray: Array.from(te),
       engineConfig: engineConfigRef.current
     });
-  }, [addToast]);
+  }, [addToast, logAction]);
+  applyAnalysisRef.current = applyAnalysis;
 
   useEffect(()=>{
     if(rawCsvRef.current){
@@ -2081,6 +3025,11 @@ export default function RingTrace(){
 
   const load=useCallback(async(csv,file=null,precomputedHash=null)=>{
     if(file){const v=validateFile(file,csv);v.errors.forEach(e=>addToast(e,"error"));v.warnings.forEach(w=>addToast(w,"warning"));if(!v.valid)return;}
+    if(file){
+      setHistory([]);
+      lastHashRef.current = "GENESIS";
+      sniperAutoRef.current = false;
+    }
     rawCsvRef.current=csv;
     setProcessing(true);
     try{
@@ -2103,7 +3052,7 @@ export default function RingTrace(){
     }catch(e){
       setProcessing(false);
       if(e.message==="__WIZARD__"){try{const{headers,rows}=rowsFromCSV(csv);setWizardData({headers,rows,filename:file?.name||"uploaded file"});}catch(e2){addToast("Parse error: "+e2.message,"error");}}
-      else addToast("Parse error: "+e.message,"error");
+      else addToast((/Secure context required/i.test(e.message)?"Security error: ":"Parse error: ")+e.message,"error");
     }
   },[addToast,applyAnalysis,trustedEntities,commitUboResolutionStats,logAction]);
 
@@ -2140,19 +3089,38 @@ export default function RingTrace(){
     addToast(`${id} removed from registry. Risk Score recalculating…`,"warning");
   },[addToast,logAction]);
 
-  // Case import — re-run through resolver so UBO stats stay aligned with current registry
+  // Case import — prefer sealed snapshot for reproducibility; fall back to re-analysis for legacy cases.
   const handleImportCase=useCallback((payload)=>{
-    const resolved=resolveTransactions(payload.txs,uboMapRef.current);
-    commitUboResolutionStats(resolved);
+    const trusted = new Set(payload.trustedEntities || []);
     setMinAmount(payload.minAmount || 1000);
     minAmountRef.current = payload.minAmount || 1000;
-    setTrustedEntities(new Set(payload.trustedEntities || []));
+    setTrustedEntities(trusted);
     setFileHash(payload.fileHash || null);
     setHistory(payload.history || []);
     setInvestigator(payload.investigator || null);
-    logAction("Imported Case File");
-    applyAnalysis(resolved.resolvedTxs, new Set(payload.trustedEntities || []));
-    addToast("Case loaded successfully. Re-running forensics…","warning");
+    if (payload.engineConfig) {
+      setEngineConfig(payload.engineConfig);
+      engineConfigRef.current = payload.engineConfig;
+    }
+
+    if (payload.analysisSnapshot && payload.graphSnapshot?.nodes && payload.graphSnapshot?.edges && payload.graphSnapshot?.txs) {
+      const restoredPats = normalizePatsContract(deserializeSnapshot(payload.analysisSnapshot));
+      const restoredGd = { nodes: payload.graphSnapshot.nodes, edges: payload.graphSnapshot.edges, txs: payload.graphSnapshot.txs };
+      setGd(restoredGd);
+      setPats(restoredPats);
+      setInsights(buildInsights(restoredPats, restoredGd.nodes, restoredGd.edges, restoredGd.txs));
+      setSel(null);
+      rawCsvRef.current = null;
+      logAction("Imported sealed case snapshot");
+      addToast("Case snapshot restored with original analysis fingerprint.","warning");
+      return;
+    }
+
+    const resolved=resolveTransactions(payload.txs || [],uboMapRef.current);
+    commitUboResolutionStats(resolved);
+    logAction("Imported legacy case file");
+    applyAnalysis(resolved.resolvedTxs, trusted);
+    addToast("Legacy case loaded. Re-running forensics with current ruleset…","warning");
   },[addToast,applyAnalysis,commitUboResolutionStats,logAction]);
 
   const handleUboUpload=useCallback(file=>{
@@ -2204,16 +3172,19 @@ export default function RingTrace(){
   const reset=useCallback(()=>{
     setGd(null);setPats(null);setInsights([]);setSel(null);setToasts([]);setWizardData(null);
     setFullscreen(false);setSniperMode(false);sniperAutoRef.current=false;
+    setHistory([]);setInvestigator(null);setFileHash(null);
     rawCsvRef.current=null;const inp=document.getElementById("rt-f");if(inp)inp.value="";
     try{if(document.exitFullscreen)document.exitFullscreen().catch(()=>{});}catch(e){ void e; }
   },[]);
 
   // ── D3 Force Graph ──
   useEffect(()=>{
-    if(!gd||!pats||!svgRef.current)return;
-    let renderNodes=gd.nodes,renderEdges=gd.edges;
-    if(sniperMode&&sniperData){renderNodes=sniperData.sniperNodes;renderEdges=sniperData.sniperEdges;}
-    const W=svgRef.current.clientWidth||800,H=svgRef.current.clientHeight||520;
+    try {
+      setGraphError(null);
+      if(!gd||!pats||!svgRef.current)return;
+      let renderNodes=gd.nodes,renderEdges=gd.edges;
+      if(sniperMode&&sniperData){renderNodes=sniperData.sniperNodes;renderEdges=sniperData.sniperEdges;}
+      const W=svgRef.current.clientWidth||800,H=svgRef.current.clientHeight||520;
     const simNodes=renderNodes.map(n=>({...n}));const simEdges=renderEdges.map(e=>({...e}));
     const svg=d3.select(svgRef.current);svg.selectAll("*").remove();
     const defs=svg.append("defs");
@@ -2221,8 +3192,8 @@ export default function RingTrace(){
     pat.append("circle").attr("cx",12).attr("cy",12).attr("r",.6).attr("fill","#0d1e38");
     svg.append("rect").attr("width","100%").attr("height","100%").attr("fill","url(#dg)");
     const mkGlow=(id,blur=4)=>{const f=defs.append("filter").attr("id",id).attr("x","-60%").attr("y","-60%").attr("width","220%").attr("height","220%");f.append("feGaussianBlur").attr("stdDeviation",blur).attr("result","blur");const m=f.append("feMerge");m.append("feMergeNode").attr("in","blur");m.append("feMergeNode").attr("in","SourceGraphic");};
-    mkGlow("glow-red",4);mkGlow("glow-amber",4);mkGlow("glow-purple",5);mkGlow("glow-cyan",3);mkGlow("glow-green",5);mkGlow("glow-rose",4);
-    [["c","#ef4444"],["h","#f59e0b"],["v","#06b6d4"],["x","#a855f7"],["e","#10b981"],["n","#1d4ed8"],["p","#fbbf24"],["s","#ff4444"]].forEach(([id,col])=>{
+    mkGlow("glow-red",4);mkGlow("glow-amber",4);mkGlow("glow-purple",5);mkGlow("glow-cyan",3);mkGlow("glow-green",5);mkGlow("glow-rose",4);mkGlow("glow-orange",4);
+    [["c","#ef4444"],["h","#f59e0b"],["v","#06b6d4"],["x","#a855f7"],["e","#10b981"],["n","#1d4ed8"],["p","#fbbf24"],["s","#ff4444"],["o","#fb923c"]].forEach(([id,col])=>{
       defs.append("marker").attr("id","a"+id).attr("viewBox","0 -4 8 8").attr("refX",28).attr("refY",0).attr("markerWidth",5).attr("markerHeight",5).attr("orient","auto")
         .append("path").attr("d","M0,-3.5L7,0L0,3.5Z").attr("fill",col).attr("fill-opacity",.9);
     });
@@ -2238,30 +3209,78 @@ export default function RingTrace(){
        .force("y",d3.forceY(H/2).strength(.05))
        .force("collide",d3.forceCollide().radius(d=>nR(d,pats)+12));
     const link=g.append("g").selectAll("line").data(simEdges).join("line")
-      .attr("stroke",d=>{const s=d.source,t=d.target;if(pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t))return"#059669";if(pats.scatterNodes?.has(s)&&pats.scatterNodes?.has(t))return"#ef4444";if(pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t))return"#f59e0b";if(pats.collusionNodes?.has(s)&&pats.collusionNodes?.has(t))return"#a855f7";if(pats.cycles.has(s)&&pats.cycles.has(t))return"#ef4444";if(pats.hubs.has(s)||pats.hubs.has(t))return"#b45309";if(pats.velocityNodes.has(s)||pats.velocityNodes.has(t))return"#0891b2";return"#1a3460";})
+      .attr("stroke",d=>{const s=d.source?.id||d.source,t=d.target?.id||d.target;if(pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t))return"#059669";if(pats.scatterNodes?.has(s)&&pats.scatterNodes?.has(t))return"#ef4444";if(pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t))return"#f59e0b";if(pats.collusionNodes?.has(s)&&pats.collusionNodes?.has(t))return"#a855f7";if(pats.cycles.has(s)&&pats.cycles.has(t))return"#ef4444";if(pats.hubs.has(s)||pats.hubs.has(t))return"#b45309";if(pats.rt010Nodes?.has(s)||pats.rt010Nodes?.has(t))return"#fb923c";if(pats.velocityNodes.has(s)||pats.velocityNodes.has(t))return"#0891b2";return"#1a3460";})
       .attr("stroke-opacity",.7).attr("stroke-width",d=>Math.max(.6,Math.min(3.5,Math.log10((d.amount||1)+1)*.7)));
     const node=g.append("g").selectAll("g").data(simNodes).join("g").style("cursor","pointer")
       .call(d3.drag().on("start",(ev,d)=>{if(!ev.active)sim.alphaTarget(.3).restart();d.fx=d.x;d.fy=d.y;}).on("drag",(ev,d)=>{d.fx=ev.x;d.fy=ev.y;}).on("end",(ev,d)=>{if(!ev.active)sim.alphaTarget(0);d.fx=null;d.fy=null;}))
-      .on("click",(ev,d)=>{ev.stopPropagation();setSel(d);});
+      .on("click",(ev,d)=>{ev.stopPropagation();setSel(d);setCtxMenu(null);})
+      .on("contextmenu",(ev,d)=>{ev.preventDefault();ev.stopPropagation();setCtxMenu({x:ev.clientX,y:ev.clientY,node:d});});
     
     node.filter(d=>nGlow(d,pats)||pats.velocityNodes.has(d.id)).append("circle").attr("r",d=>nR(d,pats)+11).attr("fill","none").attr("stroke",d=>nS(d,pats)).attr("stroke-width",.8).attr("stroke-opacity",.25).attr("stroke-dasharray","5 4");
     
-    node.filter(d=>nGlow(d,pats)).append("circle").attr("r",d=>nR(d,pats)+4).attr("fill",d=>nS(d,pats)+"22").attr("filter",d=>pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)");
+    node.filter(d=>nGlow(d,pats)).append("circle").attr("r",d=>nR(d,pats)+4).attr("fill",d=>nS(d,pats)+"22").attr("filter",d=>pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":pats.rt010Nodes?.has(d.id)?"url(#glow-orange)":"url(#glow-amber)");
     
-    node.append("circle").attr("r",d=>nR(d,pats)).attr("fill",d=>nF(d,pats)).attr("stroke",d=>nS(d,pats)).attr("stroke-width",d=>nGlow(d,pats)?2:1.2).attr("filter",d=>nGlow(d,pats)?(pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.denseNodes?.has(d.id)?"url(#glow-rose)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":"url(#glow-amber)"):pats.velocityNodes.has(d.id)?"url(#glow-cyan)":null);
+    node.append("circle").attr("r",d=>nR(d,pats)).attr("fill",d=>nF(d,pats)).attr("stroke",d=>nS(d,pats)).attr("stroke-width",d=>nGlow(d,pats)?2:1.2).attr("filter",d=>nGlow(d,pats)?(pats.scatterNodes?.has(d.id)?"url(#glow-red)":pats.verifiedHubs?.has(d.id)?"url(#glow-green)":pats.denseNodes?.has(d.id)?"url(#glow-rose)":pats.collusionNodes?.has(d.id)?"url(#glow-purple)":pats.cycles.has(d.id)?"url(#glow-red)":pats.rt010Nodes?.has(d.id)?"url(#glow-orange)":"url(#glow-amber)"):pats.velocityNodes.has(d.id)?"url(#glow-cyan)":null);
     
     node.append("text").attr("text-anchor","middle").attr("dominant-baseline","central").attr("font-family","'JetBrains Mono',monospace").attr("font-size",d=>nR(d,pats)>=14?"9px":"7px").attr("font-weight","500").attr("fill","#daeeff").attr("pointer-events","none").text(d=>d.id.length>15?d.id.slice(0,6)+"…"+d.id.slice(-6):d.id);
     sim.on("tick",()=>{
       link.attr("x1",d=>d.source.x).attr("y1",d=>d.source.y).attr("x2",d=>d.target.x).attr("y2",d=>d.target.y)
-        .attr("marker-end",d=>{const s=d.source.id,t=d.target.id;return pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t)?"url(#ae)":pats.scatterNodes?.has(s)||pats.scatterNodes?.has(t)?"url(#as)":pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t)?"url(#ap)":pats.collusionNodes?.has(s)||pats.collusionNodes?.has(t)?"url(#ax)":pats.cycles.has(s)&&pats.cycles.has(t)?"url(#ac)":pats.hubs.has(s)||pats.hubs.has(t)?"url(#ah)":pats.velocityNodes.has(s)||pats.velocityNodes.has(t)?"url(#av)":"url(#an)";});
+        .attr("marker-end",d=>{const s=typeof d.source==="object"?d.source.id:d.source,t=typeof d.target==="object"?d.target.id:d.target;return pats.verifiedHubs?.has(s)||pats.verifiedHubs?.has(t)?"url(#ae)":pats.scatterNodes?.has(s)||pats.scatterNodes?.has(t)?"url(#as)":pats.passthroughNodes?.has(s)||pats.passthroughNodes?.has(t)?"url(#ap)":pats.collusionNodes?.has(s)||pats.collusionNodes?.has(t)?"url(#ax)":pats.cycles.has(s)&&pats.cycles.has(t)?"url(#ac)":pats.hubs.has(s)||pats.hubs.has(t)?"url(#ah)":pats.rt010Nodes?.has(s)||pats.rt010Nodes?.has(t)?"url(#ao)":pats.velocityNodes.has(s)||pats.velocityNodes.has(t)?"url(#av)":"url(#an)";});
       node.attr("transform",d=>`translate(${d.x??0},${d.y??0})`);
     });
-    linkRef.current=link;nodeRef.current=node;svg.on("click",()=>setSel(null));
+    linkRef.current=link;nodeRef.current=node;svg.on("click",()=>{setSel(null);setCtxMenu(null);});
     return()=>sim.stop();
+    } catch(err) {
+      console.error("D3 rendering error:", err);
+      setGraphError(err?.message || "D3 graph rendering failed. Check malformed nodes/edges and retry.");
+    }
   },[gd,pats,sniperMode,sniperData]);
 
-  const onFile=e=>{const f=e.target.files[0];if(f){const r=new FileReader();r.onload=async ev=>{const b=ev.target.result;const h=await generateRawHash(b);load(new TextDecoder().decode(b),f,h);};r.readAsArrayBuffer(f);}};
-  const onDrop=e=>{e.preventDefault();setDragging(false);const f=e.dataTransfer.files[0];if(f){const r=new FileReader();r.onload=async ev=>{const b=ev.target.result;const h=await generateRawHash(b);load(new TextDecoder().decode(b),f,h);};r.readAsArrayBuffer(f);}};
+  const onFile=e=>{
+    const f=e.target.files[0];
+    if(!f)return;
+    const ext=(f.name.split(".").pop()||"").toLowerCase();
+    
+    if(ext!=="csv" && ext!=="txt"){
+      addToast("Please upload CSV or TXT only. PDF support was removed for forensic accuracy.","error");
+      return;
+    }
+
+    const r=new FileReader();
+    r.readAsArrayBuffer(f);
+    r.onload=async ev=>{
+      try{
+        const buf=ev.target.result;
+        const h=await generateRawHash(buf);
+        load(new TextDecoder().decode(buf),f,h);
+      }catch(err){
+        addToast(err?.message || "Hash generation failed.", "error");
+      }
+    };
+  };
+  const onDrop=e=>{
+    e.preventDefault();setDragging(false);
+    const f=e.dataTransfer.files[0];
+    if(!f)return;
+    const ext=(f.name.split(".").pop()||"").toLowerCase();
+
+    if(ext!=="csv" && ext!=="txt"){
+      addToast("Please upload CSV or TXT only. PDF support was removed for forensic accuracy.","error");
+      return;
+    }
+
+    const r=new FileReader();
+    r.readAsArrayBuffer(f);
+    r.onload=async ev=>{
+      try{
+        const buf=ev.target.result;
+        const h=await generateRawHash(buf);
+        load(new TextDecoder().decode(buf),f,h);
+      }catch(err){
+        addToast(err?.message || "Hash generation failed.", "error");
+      }
+    };
+  };
   const selTxs=sel&&gd?gd.txs.filter(t=>t.sender===sel.id||t.receiver===sel.id):[];
   const maxTxAmt=gd?Math.max(...gd.txs.map(t=>t.amount||0),1):1;
   const sniperCount=sniperData?sniperData.sniperNodes.length:0;
@@ -2273,10 +3292,13 @@ export default function RingTrace(){
         setShowSetup(false);
       }}/>}
       {showSettings && <SettingsModal currentConfig={engineConfig} onCancel={() => setShowSettings(false)} onConfirm={(cfg) => {
+        const changedKeys = Object.keys(cfg).filter(k => String(cfg[k]) !== String(engineConfig[k]));
         engineConfigRef.current = cfg;
         setEngineConfig(cfg);
         setShowSettings(false);
-        logAction("Updated Engine Config");
+        logAction(changedKeys.length > 0
+          ? `Engine config changed: ${changedKeys.map(k => `${k}=${cfg[k]}`).join('; ')}`
+          : "Engine config opened — no changes applied");
         if(gd && gd.txs) applyAnalysis(gd.txs, trustedEntities);
       }}/>}
       <div style={{display:"flex",flexDirection:"column",height:"100vh",width:"100vw",background:"var(--bg)",color:"var(--tx1)",fontFamily:"'DM Sans',sans-serif",overflow:"hidden"}}>
@@ -2326,7 +3348,7 @@ export default function RingTrace(){
             </button>
           )}
           {gd&&<button className="rt-btn" onClick={reset} style={{padding:"4px 10px",background:"none",border:"1px solid var(--b1)",borderRadius:5,color:"var(--tx2)",fontSize:10,cursor:"pointer",letterSpacing:"0.08em",fontFamily:"'Rajdhani',sans-serif",fontWeight:600}}>← NEW</button>}
-          {gd&&pats&&<ExportButton svgRef={svgRef} gd={gd} pats={pats} insights={insights} onImportCase={handleImportCase} addToast={addToast} minAmount={minAmount} trustedEntities={trustedEntities} fileHash={fileHash} history={history} investigator={investigator} uboMergeStats={uboMergeStats}/>}
+          {gd&&pats&&<ExportButton svgRef={svgRef} gd={gd} pats={pats} insights={insights} onImportCase={handleImportCase} addToast={addToast} minAmount={minAmount} trustedEntities={trustedEntities} fileHash={fileHash} history={history} investigator={investigator} uboMergeStats={uboMergeStats} engineConfig={engineConfig}/>}
           <PrivacyBadge/>
         </div>
       </div>
@@ -2388,8 +3410,8 @@ export default function RingTrace(){
                 <div style={{fontSize:8,letterSpacing:"0.2em",textTransform:"uppercase",color:"var(--tx3)",marginBottom:8,fontFamily:"'Rajdhani',sans-serif"}}>Data Source</div>
                 <div onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)} onDrop={onDrop} onClick={()=>document.getElementById("rt-f").click()} style={{border:`1.5px dashed ${dragging?"#00d4ff":"var(--b1)"}`,borderRadius:7,padding:"13px 10px",textAlign:"center",cursor:"pointer",background:dragging?"rgba(0,212,255,.05)":"transparent",transition:"all .2s"}}>
                   <div style={{fontSize:18,color:"var(--b1)",marginBottom:4}}>⬆</div>
-                  <div style={{fontSize:11,color:"var(--tx2)",lineHeight:1.6}}>Drop CSV or click to browse</div>
-                  <div style={{fontSize:9,color:"var(--tx3)",marginTop:3,fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>M-PESA · EQUITY · KCB · AIRTEL</div>
+                  <div style={{fontSize:11,color:"var(--tx2)",lineHeight:1.6}}>Drop CSV/TXT or click to browse</div>
+                  <div style={{fontSize:9,color:"var(--tx3)",marginTop:3,fontFamily:"'JetBrains Mono',monospace",letterSpacing:"0.06em"}}>M-PESA · EQUITY · KCB · AIRTEL · CSV/TXT</div>
                 </div>
                 <button className="rt-btn" onClick={()=>load(SAMPLE_CSV,null)} style={{marginTop:7,width:"100%",background:"rgba(0,212,255,.04)",border:"1px solid rgba(0,212,255,.18)",borderRadius:5,padding:"6px 0",fontSize:10,color:"#00d4ff",cursor:"pointer",letterSpacing:"0.1em",fontFamily:"'Rajdhani',sans-serif",fontWeight:600}}>▶ LOAD DEMO</button>
               </>
@@ -2480,7 +3502,18 @@ export default function RingTrace(){
           {gd&&pats&&<InsightBanner insights={insights} pats={pats} nodes={gd.nodes}/>}
           <div style={{flex:1,position:"relative",overflow:"hidden",background:"var(--bg)"}}>
             <Toast messages={toasts} onDismiss={dismissToast}/>
-            {!gd?<EmptyState onLoad={()=>load(SAMPLE_CSV,null)}/>:<svg ref={svgRef} style={{width:"100%",height:"100%"}}/>}
+            {!gd?<EmptyState onLoad={()=>load(SAMPLE_CSV,null)}/>:
+              <GraphErrorBoundary>
+                <svg ref={svgRef} style={{width:"100%",height:"100%"}}/>
+              </GraphErrorBoundary>
+            }
+            {graphError&&gd&&(
+              <div style={{position:"absolute",left:18,bottom:18,maxWidth:420,background:"rgba(127,29,29,.92)",border:"1px solid rgba(248,113,113,.55)",borderRadius:8,padding:"10px 12px",color:"#fee2e2",fontSize:10,fontFamily:"'JetBrains Mono',monospace",zIndex:6,boxShadow:"0 12px 30px rgba(0,0,0,.35)"}}>
+                <div style={{fontFamily:"'Rajdhani',sans-serif",fontWeight:800,letterSpacing:"0.12em",fontSize:10,marginBottom:4}}>GRAPH RENDER WARNING</div>
+                <div style={{lineHeight:1.45}}>{graphError}</div>
+                <button onClick={()=>{setGraphError(null);setGd(gd?{...gd,nodes:[...gd.nodes],edges:[...gd.edges]}:gd);}} style={{marginTop:8,padding:"5px 10px",background:"rgba(255,255,255,.08)",border:"1px solid rgba(255,255,255,.25)",borderRadius:4,color:"#fff",fontSize:9,cursor:"pointer"}}>Retry graph render</button>
+              </div>
+            )}
             {gd&&<div style={{position:"absolute",left:0,right:0,height:2,background:"linear-gradient(transparent,rgba(0,212,255,.12),transparent)",pointerEvents:"none",zIndex:3,animation:"rt-scan 10s linear infinite"}}/>}
 
             {/* PIECE 5: Legend — Updated for v1.0 Full Enterprise Spectrum */}
@@ -2494,6 +3527,7 @@ export default function RingTrace(){
                   ["#2e1065","#a855f7","Agent collusion (SACCO)"],
                   ["#78350f","#f59e0b","Hub / aggregator"],
                   ["#78350f","#fbbf24","Rapid pass-through (pipe)"],
+                  ["#431407","#fb923c","Bridge / coordinator (RT-010)"],
                   ["#0c4a6e","#06b6d4","Velocity structuring"],
                   ["#064e3b","#10b981","Verified corporate entity"], 
                   ["#0f1f3d","#1d4ed8","Normal account"],
@@ -2507,68 +3541,40 @@ export default function RingTrace(){
               </div>
             )}
 
-            {/* Node info panel — shows VERIFIED ENTITY status */}
+            {/* Node info panel — enhanced with progressive disclosure */}
             {sel&&pats&&(
-              <div className="rt-card" style={{position:"absolute",top:14,right:14,background:"rgba(5,13,28,.95)",border:"1px solid var(--b1)",borderRadius:8,padding:"12px 14px",minWidth:225,maxWidth:260,backdropFilter:"blur(12px)",boxShadow:`0 0 20px ${nS(sel,pats)}22`}}>
-                <div style={{fontSize:12,fontWeight:700,color:nS(sel,pats),fontFamily:"'JetBrains Mono',monospace",marginBottom:9,letterSpacing:"0.04em"}}>{sel.id}</div>
-                {[
-                  ["In-degree",sel.inDeg],
-                  ["Out-degree",sel.outDeg],
-                  ["Z-Score (Volume)", sel.zVol !== undefined ? `${sel.zVol > 0 ? "+" : ""}${sel.zVol}σ` : "N/A"],
-                  ["Z-Score (Degree)", sel.zDeg !== undefined ? `${sel.zDeg > 0 ? "+" : ""}${sel.zDeg}σ` : "N/A"],
-                  ["Transactions",selTxs.length],
-                  ["Status",
-                    pats.verifiedHubs?.has(sel.id)  ?"🟢 VERIFIED ENTITY":
-                    pats.scatterNodes?.has(sel.id)  ?"🚨 ATO SCATTER":
-                    pats.rt008Nodes?.has(sel.id)    ?"🚨 RT-008 AGGREGATE":
-                    pats.passthroughNodes?.has(sel.id)?"⚠ PASS-THROUGH":
-                    pats.collusionNodes?.has(sel.id) ?"◈ COLLUSION":
-                    pats.cycles.has(sel.id)          ?"⚠ IN CYCLE":
-                    pats.denseNodes?.has(sel.id)     ?"⚠ IN COMMUNITY":
-                    pats.hubs.has(sel.id)            ?"⚠ HUB NODE":
-                    pats.zScoreEscalations?.has(sel.id) ?"🚨 Z-ESCALATED":
-                    pats.velocityNodes.has(sel.id)   ?"⚡ VELOCITY":
-                    pats.zScoreAnomalies?.has(sel.id)?"⚠ Z-ANOMALY":
-                                                       "✓ CLEAN"],
-                ].map(([k,v])=>(
-                  <div key={k} style={{display:"flex",justifyContent:"space-between",marginBottom:5}}>
-                    <span style={{fontSize:10,color:"var(--tx3)"}}>{k}</span>
-                    <span style={{fontSize:10,fontFamily:"'JetBrains Mono',monospace",color:String(v).startsWith("⚠")||String(v).startsWith("◈")||String(v).startsWith("🚨")?"#f87171":String(v).startsWith("🟢")||String(v).startsWith("✓")?"#10b981":"var(--tx2)"}}>{v}</span>
-                  </div>
-                ))}
-                {pats.verifiedHubs?.has(sel.id)&&(
-                  <div style={{marginTop:2,marginBottom:8,padding:"6px 8px",background:"rgba(16,185,129,.08)",border:"1px solid rgba(16,185,129,.2)",borderRadius:5,fontSize:9,color:"#6ee7b7",lineHeight:1.55}}>
-                    This account is in your Trusted Entity Registry. It was detected as a high-volume hub but has been <strong>exempted from the RT-002 alert</strong> and does not contribute to the Risk Score. It remains monitored for RT-001 and RT-003.
-                  </div>
-                )}
-                {selTxs.length>0&&<>
-                  <div style={{borderTop:"1px solid var(--b0)",marginTop:2,paddingTop:7,fontSize:8,color:"var(--tx3)",marginBottom:5,letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif"}}>RECENT ACTIVITY</div>
-                  {selTxs.slice(0,4).map((tx,i)=>(
-                    <div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:9,color:"var(--tx2)",marginBottom:4,fontFamily:"'JetBrains Mono',monospace"}}>
-                      <span style={{color:tx.sender===sel.id?"#ef4444":"#06b6d4"}}>{tx.sender===sel.id?"↑":"↓"} {tx.sender===sel.id?tx.receiver:tx.sender}</span>
-                      <span style={{color:"var(--tx1)"}}>KES {(tx.amount||0).toLocaleString()}</span>
-                    </div>
-                  ))}
-                </>}
-                {(() => {
-                  const reasons = buildNodeReasons(sel.id, pats);
-                  if (reasons.length === 0) return null;
-                  return (
-                    <>
-                      <div style={{borderTop:"1px solid var(--b0)",marginTop:6,paddingTop:7,fontSize:8,color:"var(--tx3)",marginBottom:5,letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif"}}>FORENSIC EXPLAINABILITY</div>
-                      {reasons.map((r, i) => (
-                        <div key={i} style={{background:"rgba(0,0,0,0.2)", border:"1px solid var(--b1)", borderRadius:5, padding:"7px 9px", marginBottom:5}}>
-                          <div style={{display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:4}}>
-                            <span style={{fontSize:10, color:"var(--cyan)", fontWeight:700, fontFamily:"'JetBrains Mono',monospace"}}>{r.rule}</span>
-                            <span style={{fontSize:9, color:r.confidence >= 0.9 ? "#10b981" : "var(--amber)", fontFamily:"'JetBrains Mono',monospace"}}>{(r.confidence * 100).toFixed(0)}% SIGNAL</span>
-                          </div>
-                          <div style={{fontSize:9, color:"var(--tx1)", lineHeight:1.4}}>{r.explanation}</div>
-                        </div>
-                      ))}
-                    </>
-                  );
-                })()}
-                <button onClick={()=>setSel(null)} style={{marginTop:8,width:"100%",background:"none",border:"none",color:"var(--tx3)",fontSize:9,cursor:"pointer",textAlign:"left",fontFamily:"'JetBrains Mono',monospace"}}>✕ close</button>
+              <NodeInspector edges={gd?.edges || []} sel={sel} pats={pats} selTxs={selTxs} onClose={()=>setSel(null)} annotations={annotations} onAnnotate={(id,txt)=>setAnnotations(a=>({...a,[id]:txt}))} />
+            )}
+
+            {/* Right-click context menu for What-If simulation */}
+            {ctxMenu&&(
+              <div style={{position:"fixed",left:ctxMenu.x,top:ctxMenu.y,background:"rgba(5,13,28,.98)",border:"1px solid var(--b2)",borderRadius:8,boxShadow:"0 12px 40px rgba(0,0,0,.7)",backdropFilter:"blur(12px)",padding:"6px 0",zIndex:9990,animation:"rt-modal-in .15s ease both",minWidth:220}}>
+                <div style={{padding:"6px 12px",fontSize:8,color:"var(--tx3)",letterSpacing:"0.14em",fontFamily:"'Rajdhani',sans-serif",borderBottom:"1px solid var(--b0)"}}>WHAT-IF · {ctxMenu.node.id}</div>
+                <button onClick={()=>simulateAsTrusted(ctxMenu.node.id)} style={{width:"100%",display:"flex",alignItems:"center",gap:10,padding:"8px 12px",background:"transparent",border:"none",cursor:"pointer",textAlign:"left",color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace",fontSize:10}} onMouseOver={e=>e.currentTarget.style.background="rgba(16,185,129,.08)"} onMouseOut={e=>e.currentTarget.style.background="transparent"}>
+                  <span style={{color:"#10b981"}}>🛡️</span>
+                  <div><div style={{color:"var(--tx1)",fontWeight:600,fontSize:10}}>Simulate as Trusted</div><div style={{fontSize:8,color:"var(--tx3)",marginTop:1}}>Re-run with this entity whitelisted</div></div>
+                </button>
+                <button onClick={()=>simulateRemoval(ctxMenu.node.id)} style={{width:"100%",display:"flex",alignItems:"center",gap:10,padding:"8px 12px",background:"transparent",border:"none",cursor:"pointer",textAlign:"left",color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace",fontSize:10}} onMouseOver={e=>e.currentTarget.style.background="rgba(239,68,68,.08)"} onMouseOut={e=>e.currentTarget.style.background="transparent"}>
+                  <span style={{color:"#ef4444"}}>❌</span>
+                  <div><div style={{color:"var(--tx1)",fontWeight:600,fontSize:10}}>Remove from Network</div><div style={{fontSize:8,color:"var(--tx3)",marginTop:1}}>Filter out all transactions involving this entity</div></div>
+                </button>
+                <div style={{borderTop:"1px solid var(--b0)",margin:"2px 0"}}/>
+                <button onClick={()=>{setSel(ctxMenu.node);setCtxMenu(null);}} style={{width:"100%",display:"flex",alignItems:"center",gap:10,padding:"8px 12px",background:"transparent",border:"none",cursor:"pointer",textAlign:"left",color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace",fontSize:10}} onMouseOver={e=>e.currentTarget.style.background="rgba(0,212,255,.06)"} onMouseOut={e=>e.currentTarget.style.background="transparent"}>
+                  <span style={{color:"#00d4ff"}}>🔍</span>
+                  <div><div style={{color:"var(--tx1)",fontWeight:600,fontSize:10}}>Deep Inspect</div><div style={{fontSize:8,color:"var(--tx3)",marginTop:1}}>Open full forensic inspector panel</div></div>
+                </button>
+              </div>
+            )}
+
+            {/* Simulation active banner */}
+            {simulation&&(
+              <div style={{position:"absolute",top:14,left:"50%",transform:"translateX(-50%)",background:"rgba(245,158,11,.1)",border:"1px solid rgba(245,158,11,.4)",borderRadius:6,padding:"6px 14px",display:"flex",alignItems:"center",gap:10,zIndex:9980,animation:"rt-banner-in .25s ease both",backdropFilter:"blur(8px)"}}>
+                <div style={{width:6,height:6,borderRadius:"50%",background:"#f59e0b",animation:"rt-blink 2s infinite"}}/>
+                <div>
+                  <div style={{fontSize:10,color:"#f59e0b",fontWeight:700,fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em"}}>SIMULATION ACTIVE</div>
+                  <div style={{fontSize:8,color:"var(--tx2)",fontFamily:"'JetBrains Mono',monospace"}}>{simulation.type==='trusted'?'🛡️':'❌'} {simulation.nodeId} — {simulation.type==='trusted'?'marked trusted':'removed'}</div>
+                </div>
+                <button onClick={dismissSimulation} className="rt-btn" style={{padding:"3px 10px",background:"none",border:"1px solid rgba(245,158,11,.4)",borderRadius:4,color:"#f59e0b",fontSize:9,cursor:"pointer",fontFamily:"'Rajdhani',sans-serif",letterSpacing:"0.06em",fontWeight:600,marginLeft:8}}>DISMISS</button>
               </div>
             )}
           </div>
